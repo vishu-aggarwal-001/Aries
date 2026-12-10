@@ -1,6 +1,6 @@
 import type { Repo } from "../db.ts";
 import {
-  Agent, MODEL_LIST, State, STATUSES, addComment, agentByRef, createTask, nameOf, newId, orderByRef, requestApproval,
+  Agent, MODEL_LIST, State, STATUSES, addComment, agentByRef, createTask, nameOf, newId, orderByRef, requestApproval, MEMORY_MAX,
   taskByRef, updateTask, writeDoc, OPEN, now,
 } from "../model.ts";
 import { boundTools, describeConnections, type Connections } from "../connectors/index.ts";
@@ -40,6 +40,10 @@ export const INTERNAL_TOOLS = [
     input_schema: obj({ order: str("Order number"), stage: str("Stage", { enum: STAGES }), carrier: str("Carrier"), tracking_number: str("Tracking number"), note: str("Internal note") }, ["order"]),
   },
   { name: "list_products", description: "Products and stock levels.", input_schema: obj({ low_stock_only: { type: "boolean" }, search: str("Search text") }) },
+  {
+    name: "update_memory", description: "Replace your working notes (shown to you at the start of every heartbeat). Keep them short and current: decisions, preferences, what you're waiting on, lessons. Max 4,000 characters.",
+    input_schema: obj({ notes: str("Your full notes, rewritten") }, ["notes"]),
+  },
   { name: "end_heartbeat", description: "Finish with a one-paragraph summary of what you did and what's next.", input_schema: obj({ summary: str("Summary for the owner") }, ["summary"]) },
 ];
 
@@ -143,9 +147,18 @@ export async function execTool(env: Env, name: string, input: any): Promise<stri
       const list = s.products.filter(p => (!input.low_stock_only || (p.inventory != null && p.inventory <= s.settings.lowStock)) && (!q || `${p.title} ${p.sku}`.toLowerCase().includes(q))).slice(0, 60);
       return list.length ? list.map(p => `${p.title}${p.sku ? ` (${p.sku})` : ""} — ${p.price.toFixed(2)} ${p.currency} — stock ${p.inventory ?? "untracked"} — ${p.status}`).join("\n") : "No products.";
     }
+    case "update_memory": {
+      const notes = String(input.notes ?? "").trim();
+      if (notes.length > MEMORY_MAX) throw new Error(`Notes are ${notes.length} characters; the limit is ${MEMORY_MAX}. Shorten them and try again.`);
+      await m(d => { const a = d.agents.find(x => x.id === me.id); if (a) a.memory = notes; });
+      return "Notes saved.";
+    }
     case "end_heartbeat": throw new EndHeartbeat(input.summary ?? "");
   }
   throw new Error("Unknown tool " + name);
 }
+
+/** Internal tools that only look things up. A heartbeat that used nothing else changed nothing. */
+export const READ_ONLY_TOOLS = new Set(["list_tasks", "get_task", "read_document", "list_connections", "list_orders", "get_order", "list_products", "end_heartbeat"]);
 
 export const openTaskCount = (s: State, id: string) => s.tasks.filter(t => t.assigneeId === id && OPEN.has(t.status)).length;

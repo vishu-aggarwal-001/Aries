@@ -3,7 +3,7 @@ import { streamSSE } from "hono/streaming";
 import { randomBytes } from "node:crypto";
 import { bus, type Repo } from "./db.ts";
 import {
-  BOARD, CATEGORIES, MODEL_LIST, State, addComment, agentByRef, ceoOf, createTask, fire, hire, log, newId, now, resolveApproval,
+  BOARD, CATEGORIES, MODEL_LIST, PLAYBOOK_MAX, MEMORY_MAX, State, addComment, agentByRef, ceoOf, createTask, fire, hire, log, newId, now, resolveApproval,
   updateTask, upsertOrders, upsertProducts, commerceTriggers, Order,
 } from "./model.ts";
 import { TEMPLATES, foundState } from "./templates.ts";
@@ -129,6 +129,11 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
     const b = await c.req.json();
     await mut(c, s => {
       if (b.name) s.name = String(b.name).slice(0, 120); if (b.goal) s.goal = String(b.goal).slice(0, 2000);
+      if (b.playbook != null) {
+        const pb = String(b.playbook).trim(); if (pb.length > PLAYBOOK_MAX) throw bad(`The playbook can be up to ${PLAYBOOK_MAX.toLocaleString()} characters`);
+        // No wake-ups: every agent sees the new playbook at its next check-in, and waking the whole crew per edit costs money.
+        s.playbook = pb;
+      }
       if (b.policies) for (const k of CATEGORIES.map(x => x.key)) if (b.policies[k]) {
         const p = b.policies[k]; s.policies[k] = { mode: ["auto", "ask", "never"].includes(p.mode) ? p.mode : s.policies[k].mode, autoLimitUsd: Math.max(0, Number(p.autoLimitUsd ?? s.policies[k].autoLimitUsd) || 0) };
       }
@@ -337,7 +342,8 @@ function clientIp(c: any): string {
 
 function pick(o: any, keys: string[]) { const r: any = {}; for (const k of keys) if (o?.[k] !== undefined) r[k] = o[k]; return r; }
 function sanitizeAgent(b: any, partial = false): any {
-  const a: any = pick(b, ["name", "title", "role", "instructions", "reportsTo", "model", "budgetUsd", "heartbeatMin", "paused", "emoji"]);
+  const a: any = pick(b, ["name", "title", "role", "instructions", "reportsTo", "model", "budgetUsd", "heartbeatMin", "paused", "emoji", "memory"]);
+  if (a.memory != null) a.memory = String(a.memory).trim().slice(0, MEMORY_MAX);
   if (a.model && !MODEL_LIST.includes(a.model)) delete a.model;
   if (a.budgetUsd != null) a.budgetUsd = Math.max(0, Number(a.budgetUsd) || 0);
   if (a.heartbeatMin != null) a.heartbeatMin = Math.max(5, Number(a.heartbeatMin) || 45);

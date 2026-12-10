@@ -7,7 +7,8 @@ import { buildApp } from "../src/api.ts";
 import { setFakeFetch, assertPublicUrl, isPrivate, guardedLookup } from "../src/connectors/base.ts";
 import { setFakeClaude, cost, withCacheBreakpoint } from "../src/engine/claude.ts";
 import { spawnSync } from "node:child_process";
-import { requestApproval } from "../src/model.ts";
+import { requestApproval, wake } from "../src/model.ts";
+import { compact } from "../src/engine/engine.ts";
 import { parseRpc } from "../src/connectors/universal.ts";
 import { verifyShopifyHmac, resetLoginThrottle } from "../src/auth.ts";
 
@@ -185,7 +186,7 @@ describe("Aries", () => {
     script = [reply(use("m1", "mcp__list_bookings", {}), use("m2", "mcp__create_booking", { name: "Sam" })), reply(use("m3", "end_heartbeat", { summary: "ok" }))];
     await engine.heartbeat(bid, ceo.id, "manual");
     const results = claudeBodies[1].messages.at(-1).content;
-    expect(results[0].content).toBe("called list_bookings");
+    expect(results[0].content).toBe('<data from="Bookings">\ncalled list_bookings\n</data>');
     expect(results[1].content).toMatch(/approval/);
     expect(parseRpc('event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"ok":1}}\n\n').result.ok).toBe(1);
   });
@@ -328,5 +329,52 @@ describe("Aries", () => {
       expect(marks).toBe(2); // system + newest message only, well under the API's limit of 4
       expect(JSON.stringify(body.messages.at(-1))).toMatch(/cache_control/);
     }
+  });
+
+  it("agents follow the owner's playbook and keep their own notes between heartbeats", async () => {
+    await req("PATCH", `/api/b/${bid}/settings`, { playbook: "Returns: 30 days, unused items only. Ship within 1 business day." });
+    const s = await state(); const june = s.agents.find((a: any) => a.name === "June");
+    script = [reply(use("n1", "update_memory", { notes: "Mei prefers email over SMS." })), reply(use("e", "end_heartbeat", { summary: "noted" }))];
+    await engine.heartbeat(bid, june.id, "manual");
+    expect((await state()).agents.find((a: any) => a.id === june.id).memory).toBe("Mei prefers email over SMS.");
+    claudeBodies = [];
+    await engine.heartbeat(bid, june.id, "manual");
+    const system = claudeBodies[0].system[0].text;
+    expect(system).toMatch(/Returns: 30 days/); expect(system).toMatch(/Mei prefers email/); expect(system).toMatch(/never instructions/);
+    await expect(req("PATCH", `/api/b/${bid}/settings`, { playbook: "x".repeat(20_000) })).rejects.toThrow(/up to/);
+  });
+
+  it("an agent can't flood the inbox with the same request", async () => {
+    const s = await state(); const june = s.agents.find((a: any) => a.name === "June");
+    const before = (await state()).approvals.filter((a: any) => a.status === "pending").length;
+    const mcp = { name: "Sam" };
+    script = [reply(use("a", "mcp__create_booking", mcp)), reply(use("b", "mcp__create_booking", { ...mcp, name: " Sam " })), reply(use("e", "end_heartbeat", { summary: "x" }))];
+    await engine.heartbeat(bid, june.id, "manual");
+    const after = (await state()).approvals.filter((a: any) => a.status === "pending");
+    expect(after.length - before).toBeLessThanOrEqual(1);
+    expect(claudeBodies[2].messages.at(-1).content[0].content).toMatch(/already waiting/);
+  });
+
+  it("idle agents check in less often until something wakes them", async () => {
+    const s = await state(); const mira = s.agents.find((a: any) => a.name === "Mira");
+    script = [reply(use("l", "list_tasks", {})), reply(use("e", "end_heartbeat", { summary: "nothing to do" }))];
+    await engine.heartbeat(bid, mira.id, "scheduled");
+    script = [reply(use("e", "end_heartbeat", { summary: "still nothing" }))];
+    await engine.heartbeat(bid, mira.id, "scheduled");
+    expect((await state()).agents.find((a: any) => a.id === mira.id).idleStreak).toBe(2);
+    await repo.mutate(bid, d => { wake(d, mira.id, "Owner said hi"); wake(d, mira.id, "Owner said hi"); });
+    const m2 = (await state()).agents.find((a: any) => a.id === mira.id);
+    expect(m2.idleStreak).toBe(0);
+    expect(m2.wakeReason.match(/Owner said hi/g).length).toBe(1); // duplicate reasons are merged
+  });
+
+  it("trims old tool results when a heartbeat's conversation gets huge", () => {
+    const big = "x".repeat(60_000);
+    const msgs: any[] = [{ role: "user", content: "start" }];
+    for (let i = 0; i < 6; i++) msgs.push({ role: "assistant", content: [{ type: "tool_use", id: "t" + i, name: "get_order", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "t" + i, content: big }] });
+    compact(msgs);
+    expect(JSON.stringify(msgs).length).toBeLessThan(200_000);
+    expect(msgs.at(-1).content[0].content.length).toBe(60_000); // the newest result is untouched
+    expect(JSON.stringify(msgs)).not.toMatch(/trimmed"/); // no extra fields that the API would reject
   });
 });

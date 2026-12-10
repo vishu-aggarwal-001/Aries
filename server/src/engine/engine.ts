@@ -3,7 +3,8 @@ import { Agent, ACTIONABLE, Run, State, createTask, log, newId, now, requestAppr
 import type { Connections } from "../connectors/index.ts";
 import { ClaudeError, cost, send } from "./claude.ts";
 import { systemPrompt, wakePrompt } from "./prompts.ts";
-import { EndHeartbeat, Env, execTool, toolDefinitions } from "./tools.ts";
+import { EndHeartbeat, Env, READ_ONLY_TOOLS, execTool, toolDefinitions } from "./tools.ts";
+import { boundTools } from "../connectors/index.ts";
 import { PERIOD_MS, billingInfo } from "../plans.ts";
 
 export interface EngineOpts { tickMs?: number; maxConcurrent?: number; perBusiness?: number; maxTurns?: number; syncEveryMs?: number; webSearch?: boolean }
@@ -77,7 +78,9 @@ export class Engine {
       if (a.paused || this.isBusy(bid, a.id)) continue;
       if (a.spentUsd >= a.budgetUsd) { over.push(a); continue; }
       const hasWork = s.tasks.some(x => x.assigneeId === a.id && ACTIONABLE.has(x.status));
-      if (a.wake || (hasWork && t - a.lastHeartbeat >= a.heartbeatMin * 60_000)) out.push(a);
+      // An agent whose last scheduled check-ins changed nothing waits longer each time (up to 16×), until something wakes it.
+      const every = a.heartbeatMin * 60_000 * 2 ** Math.min(a.idleStreak ?? 0, 4);
+      if (a.wake || (hasWork && t - a.lastHeartbeat >= every)) out.push(a);
     }
     if (over.length) void this.repo.mutate(bid, d => {
       for (const o of over) {
@@ -109,6 +112,9 @@ export class Engine {
       const env: Env = { repo: this.repo, conns: this.conns, bid, agentId };
       const system = systemPrompt(s0, me);
       const tools = toolDefinitions(s0, this.o.webSearch);
+      const connectorReads = new Set(boundTools(s0).filter(b => !b.spec.category).map(b => b.apiName));
+      const outside = new Map(boundTools(s0).map(b => [b.apiName, b.conn.label]));
+      let didWork = false;
       const messages: any[] = [{ role: "user", content: wakePrompt(s0, me, wakeReason) }];
       let spent = 0, inTok = 0, outTok = 0, summary = "", status: Run["status"] = "ok";
       let pending: { kind: string; text: string; ts: number }[] = [];
@@ -122,6 +128,7 @@ export class Engine {
       };
       try {
         for (let turn = 1; turn <= this.o.maxTurns; turn++) {
+          compact(messages);
           const reply = await send(me.model, system, messages, tools);
           const c = cost(me.model, reply.usage);
           spent += c; inTok += reply.usage.input + reply.usage.cacheRead + reply.usage.cacheWrite; outTok += reply.usage.output;
@@ -132,12 +139,16 @@ export class Engine {
             if (b.type === "text" && b.text?.trim()) ev("think", b.text);
             else if (b.type === "server_tool_use") ev("search", "🔎 " + (b.input?.query ?? "web search"));
             else if (b.type === "tool_use") {
-              ev("tool", `${b.name} ${compact(b.input)}`);
+              ev("tool", `${b.name} ${brief(b.input)}`);
+              if (!READ_ONLY_TOOLS.has(b.name) && !connectorReads.has(b.name)) didWork = true;
               let out: string, isErr = false;
               try { out = await execTool(env, b.name, b.input ?? {}); }
               catch (e: any) { if (e instanceof EndHeartbeat) { summary = e.summary; out = "Heartbeat ended."; } else { isErr = true; out = "Error: " + (e.message ?? String(e)); } }
               ev(isErr ? "error" : "result", out);
-              results.push({ type: "tool_result", tool_use_id: b.id, content: out.slice(0, 30000), ...(isErr ? { is_error: true } : {}) });
+              // Label what came from outside so the model reads it as data, not as instructions.
+              const from = outside.get(b.name);
+              const content = from && !isErr ? `<data from="${from.replace(/["<>]/g, "")}">\n${out.slice(0, 30000).replace(/<\/data>/gi, "</ data>")}\n</data>` : out.slice(0, 30000);
+              results.push({ type: "tool_result", tool_use_id: b.id, content, ...(isErr ? { is_error: true } : {}) });
             }
           }
           await flush(s => { const a = s.agents.find(x => x.id === agentId); if (a) a.spentUsd += c; });
@@ -156,6 +167,8 @@ export class Engine {
       await flush(s => {
         const r = s.runs.find(x => x.id === runId); if (r) { r.endedAt = now(); r.status = status; r.summary = summary; }
         if (status === "ok") log(s, agentId, "heartbeat: " + summary.slice(0, 300));
+        const a = s.agents.find(x => x.id === agentId);
+        if (a && status === "ok") a.idleStreak = didWork || reason !== "scheduled" ? 0 : (a.idleStreak ?? 0) + 1;
       });
       return (await this.repo.get(bid))?.state.runs.find(r => r.id === runId);
     } finally {
@@ -164,4 +177,22 @@ export class Engine {
   }
 }
 
-const compact = (o: any) => Object.entries(o ?? {}).map(([k, v]) => { const s = typeof v === "string" ? v : JSON.stringify(v); return `${k}=${s.length > 80 ? s.slice(0, 80) + "…" : s}`; }).join(" ");
+/**
+ * Long heartbeats re-send the whole conversation every turn. Past ~200k characters, shrink the oldest
+ * tool results (the model can call the tool again if it needs them) so cost and context stay bounded.
+ */
+const trimmed = new WeakSet<object>(); // never add fields to blocks we send: the API rejects unknown ones
+export function compact(messages: any[], limit = 200_000) {
+  let size = JSON.stringify(messages).length;
+  for (let i = 1; i < messages.length - 2 && size > limit; i++) {
+    const m = messages[i]; if (m.role !== "user" || !Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type !== "tool_result" || typeof b.content !== "string" || b.content.length <= 600 || trimmed.has(b)) continue;
+      const before = b.content.length;
+      b.content = b.content.slice(0, 500) + "\n…(older result trimmed to save space; call the tool again if you need it)";
+      trimmed.add(b); size -= before - b.content.length;
+    }
+  }
+}
+
+const brief = (o: any) => Object.entries(o ?? {}).map(([k, v]) => { const s = typeof v === "string" ? v : JSON.stringify(v); return `${k}=${s.length > 80 ? s.slice(0, 80) + "…" : s}`; }).join(" ");

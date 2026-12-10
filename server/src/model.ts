@@ -18,6 +18,10 @@ export interface Agent {
   instructions: string; budgetUsd: number; spentUsd: number; heartbeatMin: number; paused: boolean;
   lastHeartbeat: number; wake: boolean; wakeReason: string; emoji: string; hue: number;
   runs: number; tasksDone: number; createdAt: number;
+  /** The agent's own working notes, kept between heartbeats (update_memory). */
+  memory?: string;
+  /** Scheduled heartbeats in a row that changed nothing; spaces out the next ones. */
+  idleStreak?: number;
 }
 export interface Task {
   id: string; number: number; title: string; description: string; status: TaskStatus; priority: string;
@@ -81,7 +85,11 @@ export interface State {
   runs: Run[]; activity: Activity[];
   connections: Connection[]; products: Product[]; orders: Order[]; actions: Action[];
   policies: Record<Category, Policy>; settings: BizSettings; seen: { orders: string[]; lowStock: string[] };
+  /** The owner's facts and policies every agent must follow: returns, shipping times, voice, FAQs. */
+  playbook?: string;
 }
+export const PLAYBOOK_MAX = 12_000;
+export const MEMORY_MAX = 4_000;
 
 export const DEFAULT_POLICIES: Record<Category, Policy> = {
   customer_message: { mode: "ask", autoLimitUsd: 0 },
@@ -98,7 +106,7 @@ export function emptyState(name: string, goal: string, kind: string): State {
     agents: [], tasks: [], comments: [], docs: [], approvals: [], routines: [], runs: [], activity: [],
     connections: [], products: [], orders: [], actions: [],
     policies: structuredClone(DEFAULT_POLICIES), settings: { lowStock: 3, autoOrderTasks: true, monthlyAgentBudgetUsd: 50 },
-    seen: { orders: [], lowStock: [] },
+    seen: { orders: [], lowStock: [] }, playbook: "",
   };
 }
 
@@ -141,7 +149,9 @@ export function log(s: State, actor: string, text: string, taskId?: string | nul
 export function wake(s: State, agentId: string | null | undefined, reason: string, except?: string | null) {
   if (!agentId || agentId === except || agentId === BOARD) return;
   const a = agentOf(s, agentId); if (!a) return;
-  a.wake = true; a.wakeReason = (a.wakeReason + "\n• " + reason).trim().slice(-1800);
+  a.wake = true; a.idleStreak = 0;
+  const line = "• " + reason;
+  if (!a.wakeReason.split("\n").includes(line)) a.wakeReason = (a.wakeReason + "\n" + line).trim().slice(-1800);
 }
 
 export function createTask(s: State, p: {

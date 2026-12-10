@@ -130,6 +130,9 @@ export class Connections {
       await this.repo.mutate(bid, s => { s.actions.push({ ...action, status: "blocked", result: "Blocked by the business's rules", finishedAt: now() }); });
       return `Blocked: this business does not allow "${labelOf(spec.category)}" actions. Tell the board what you wanted to do and why, or find another way.`;
     }
+    // Agents that forget they already asked would flood the owner's inbox with copies of one request.
+    const same = row.state.actions.find(a => a.status === "pending" && a.connectionId === bound.conn.id && a.tool === spec.name && sameInput(a.input, input));
+    if (!isBoard && same) return `This exact request is already waiting for the board's approval ("${same.summary.split("\n")[0].slice(0, 120)}"). Don't ask again; you'll be woken with the result.`;
     if (isBoard || (policy.mode === "auto" && amount >= 0 && amount <= policy.autoLimitUsd)) {
       await this.repo.mutate(bid, s => { s.actions.push({ ...action, status: "running" }); });
       return this.execute(bid, action.id);
@@ -192,3 +195,9 @@ export class Connections {
 }
 
 const labelOf = (c: string) => ({ customer_message: "message customers", spend: "spend money", refund: "refund", store_update: "change the store", payment_link: "payment link", external_write: "write to other apps" } as any)[c] ?? c;
+
+/** Same request, ignoring key order and surrounding whitespace in strings. */
+function sameInput(a: any, b: any): boolean {
+  const norm = (v: any): any => Array.isArray(v) ? v.map(norm) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map(k => [k, norm(v[k])])) : typeof v === "string" ? v.trim() : v;
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
