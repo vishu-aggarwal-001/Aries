@@ -26,6 +26,13 @@ The demo simulates a Shopify store, Shippo and email, and scripts the agents, so
 
 For real use: copy `.env.example` to `.env`, fill it in, then `npm start` (or `docker compose up`).
 
+## Deploy
+
+- **Render (one click):** New → Blueprint → pick this repo. `render.yaml` creates the app and Postgres and
+  generates `JWT_SECRET` and `SECRET_KEY`; you fill in `ANTHROPIC_API_KEY`, `PUBLIC_URL` and the Stripe/Shopify keys.
+- **Anywhere with Docker:** `docker compose up` (see `docker-compose.yml`), or build the `Dockerfile`.
+- Signed-out visitors to `/` see the landing page; `/signup` and `/login` are the forms.
+
 ## Tests
 
 ```bash
@@ -51,6 +58,21 @@ cd server && npm test     # end-to-end: accounts, tenancy, roles, Shopify sync, 
   refuses to start without real `JWT_SECRET` and `SECRET_KEY` values.
 - **Billing**: plans in `server/src/plans.ts` (price and monthly AI allowance), Stripe Checkout + webhook,
   per-business usage metering with a hard stop.
+
+## Scaling
+
+One process (`ARIES_ROLE=all`) is fine to start. With more customers, run two kinds of process against the same Postgres:
+
+- `ARIES_ROLE=web`: the API and web app. Stateless; add more behind a load balancer as traffic grows.
+- `ARIES_ROLE=worker`: runs the agents. Add more as the crews grow. A lease in Postgres makes sure no two
+  workers run the same agent at once, and check-ins left behind by a crashed worker are marked interrupted.
+
+Check-in step logs live in their own `run_events` table (kept 30 days), so a running agent appends rows instead
+of rewriting the business document every turn. Deploys send SIGTERM; running check-ins get `SHUTDOWN_GRACE_MS`
+to finish. `/api/health` checks the database too, so point uptime monitors and load balancers at it.
+
+Still to do at much larger scale: move tasks, comments and orders out of the per-business JSON document into
+their own tables, and switch live updates from polling to Postgres `LISTEN/NOTIFY` when using split processes.
 
 ## Android
 

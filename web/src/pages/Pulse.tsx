@@ -15,7 +15,7 @@ export function Pulse({ b }: { b: any }) {
   const toShip = s.orders.filter((o: any) => o.stage === "to_ship").length;
   const pending = s.approvals.filter((a: any) => a.status === "pending");
   const low = s.products.filter((p: any) => p.inventory != null && p.inventory <= s.settings.lowStock).length;
-  const liveRuns = s.runs.filter((r: any) => r.status === "running");
+  const liveRuns: any[] = b.liveRuns ?? [];
   const ceo = s.agents.find((a: any) => !a.reportsTo);
   const brief = [...s.docs].reverse().find((d: any) => d.key === "daily-brief");
   const broken = s.connections.filter((c: any) => c.status === "error");
@@ -75,7 +75,7 @@ export function Pulse({ b }: { b: any }) {
       {liveRuns.length > 0 && <>
         <Section title="Working right now" />
         <div className="stack">{liveRuns.map((r: any) => {
-          const last = r.events[r.events.length - 1];
+          const last = r.last;
           return (
             <Link key={r.id} to={`/b/${bid}/run/${r.id}`} className="card click row" style={{ color: "inherit" }}>
               <Avatar a={agentOf(s, r.agentId)} size={32} live />
@@ -92,8 +92,9 @@ export function Pulse({ b }: { b: any }) {
           <div key={a.id} className="card row">
             <Avatar a={agentOf(s, a.requestedBy)} size={30} />
             <div className="grow"><div className="bold clamp2">{a.title}</div><div className="small muted">{nameOf(s, a.requestedBy)} · {ago(a.createdAt)}</div></div>
-            {a.type !== "question" && <button className="btn sm" disabled={busy} onClick={() => run(() => act(bid, "POST", `/approvals/${a.id}`, { approve: true }))}>Approve</button>}
-            <button className="btn ghost sm" onClick={() => nav(`/b/${bid}/inbox`)}>Open</button>
+            {/* Emails, purchases, hires and budgets are read in the inbox first; only reviews get a one-tap approve here. */}
+            {a.type === "review" && <button className="btn sm" disabled={busy} onClick={() => run(() => act(bid, "POST", `/approvals/${a.id}`, { approve: true }), "Approved")}>Approve</button>}
+            <button className={"btn sm" + (a.type === "review" ? " ghost" : "")} onClick={() => nav(`/b/${bid}/inbox`)}>{a.type === "review" ? "Open" : "Review"}</button>
           </div>
         ))}</div>
       </>}

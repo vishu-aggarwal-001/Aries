@@ -36,7 +36,7 @@ export function boundTools(s: State): BoundTool[] {
 
 export const describeConnections = (s: State) =>
   s.connections.length
-    ? s.connections.map(c => `- ${c.label} (${defOf(c.type)?.label ?? c.type}) — ${c.status}${c.error ? `: ${c.error}` : ""}; tools prefixed ${slugOf(s, c)}__`).join("\n")
+    ? s.connections.map(c => `- ${named(c.label, defOf(c.type)?.label ?? c.type)} — ${c.status}${c.error ? `: ${c.error}` : ""}; tools prefixed ${slugOf(s, c)}__`).join("\n")
     : "(nothing connected yet)";
 
 export class Connections {
@@ -63,7 +63,7 @@ export class Connections {
     await this.repo.setSecret(bid, conn.id, secrets);
     await this.repo.mutate(bid, s => {
       s.connections.push(conn); log(s, BOARD, `connected ${conn.label}`);
-      for (const a of s.agents.filter(a => !a.reportsTo)) wake(s, a.id, `${conn.label} (${def.label}) was just connected. Its tools are now available to the team.`);
+      for (const a of s.agents.filter(a => !a.reportsTo)) wake(s, a.id, `${named(conn.label, def.label)} was just connected. Its tools are now available to the team.`);
     });
     if (def.sync) await this.sync(bid, conn.id).catch(() => {});
     return conn;
@@ -130,6 +130,9 @@ export class Connections {
       await this.repo.mutate(bid, s => { s.actions.push({ ...action, status: "blocked", result: "Blocked by the business's rules", finishedAt: now() }); });
       return `Blocked: this business does not allow "${labelOf(spec.category)}" actions. Tell the board what you wanted to do and why, or find another way.`;
     }
+    // Agents that forget they already asked would flood the owner's inbox with copies of one request.
+    const same = row.state.actions.find(a => a.status === "pending" && a.connectionId === bound.conn.id && a.tool === spec.name && sameInput(a.input, input));
+    if (!isBoard && same) return `This exact request is already waiting for the board's approval ("${same.summary.split("\n")[0].slice(0, 120)}"). Don't ask again; you'll be woken with the result.`;
     if (isBoard || (policy.mode === "auto" && amount >= 0 && amount <= policy.autoLimitUsd)) {
       await this.repo.mutate(bid, s => { s.actions.push({ ...action, status: "running" }); });
       return this.execute(bid, action.id);
@@ -171,12 +174,17 @@ export class Connections {
     return text;
   }
 
-  /** Board decision on an approval of type "action". */
-  async decide(bid: string, approvalId: string, approve: boolean, note: string) {
+  /**
+   * Board decision on an approval of type "action". For customer messages the owner may first edit the
+   * text fields (fix wording, a name, a date); nothing else about the action can change.
+   */
+  async decide(bid: string, approvalId: string, approve: boolean, note: string, edits?: Record<string, unknown>) {
+    let edited = false;
     const { result: ap } = await this.repo.mutate(bid, s => {
       const a = s.approvals.find(x => x.id === approvalId && x.status === "pending" && x.type === "action"); if (!a) return undefined;
-      a.status = approve ? "approved" : "rejected"; a.response = note; a.resolvedAt = now();
       const act = s.actions.find(x => x.id === a.actionId);
+      if (approve && act && edits && Object.keys(edits).length) edited = applyEdits(s, act, edits);
+      a.status = approve ? "approved" : "rejected"; a.response = note; a.resolvedAt = now();
       if (act && !approve) { act.status = "rejected"; act.result = note || "Rejected by the board"; act.finishedAt = now(); }
       if (act && approve) act.status = "running";
       return { ...a };
@@ -184,7 +192,7 @@ export class Connections {
     if (!ap) return;
     const text = approve ? await this.execute(bid, ap.actionId!) : `The board rejected it.${note ? ` Note: ${note}` : ""}`;
     await this.repo.mutate(bid, s => {
-      const msg = `Your request "${ap.title}" was ${approve ? "approved" : "rejected"}. Result: ${text.slice(0, 1200)}${approve && note ? `\nBoard note: ${note}` : ""}`;
+      const msg = `Your request "${ap.title}" was ${approve ? (edited ? "edited by the board, then approved" : "approved") : "rejected"}. Result: ${text.slice(0, 1200)}${approve && note ? `\nBoard note: ${note}` : ""}`;
       wake(s, ap.requestedBy, msg);
       if (ap.taskId && taskOf(s, ap.taskId) && agentOf(s, ap.requestedBy)) addComment(s, ap.taskId, "system", (approve ? "✅ " : "⛔ ") + msg.slice(0, 1500));
     });
@@ -192,3 +200,33 @@ export class Connections {
 }
 
 const labelOf = (c: string) => ({ customer_message: "message customers", spend: "spend money", refund: "refund", store_update: "change the store", payment_link: "payment link", external_write: "write to other apps" } as any)[c] ?? c;
+
+/** Owner edits to a pending action. Only text fields of customer messages; the cost must not change. */
+function applyEdits(s: State, act: State["actions"][number], edits: Record<string, unknown>): boolean {
+  if (act.category !== "customer_message") throw Object.assign(new Error("Only customer messages can be edited before approval"), { status: 400 });
+  const next = { ...act.input };
+  for (const [k, v] of Object.entries(edits)) {
+    if (typeof act.input?.[k] !== "string" || typeof v !== "string") throw Object.assign(new Error(`"${k}" can't be edited`), { status: 400 });
+    if (v.length > 20_000) throw Object.assign(new Error(`"${k}" is too long`), { status: 400 });
+    next[k] = v;
+  }
+  if (sameInput(next, act.input)) return false;
+  const conn = s.connections.find(c => c.id === act.connectionId);
+  const spec = conn && defOf(conn.type)?.tools(conn).find(t => t.name === act.tool);
+  if (!conn || !spec) throw Object.assign(new Error("The app was disconnected"), { status: 409 });
+  const ctx: Ctx = { conn, secrets: {}, state: s };
+  if ((spec.amountUsd?.(next, ctx) ?? 0) !== (spec.amountUsd?.(act.input, ctx) ?? 0)) throw Object.assign(new Error("That edit would change the cost; decline and ask the crew instead"), { status: 400 });
+  act.input = next;
+  act.summary = spec.summary?.(next, ctx) ?? act.summary;
+  log(s, BOARD, `edited before approving: ${act.summary.split("\n")[0].slice(0, 120)}`, act.taskId);
+  return true;
+}
+
+/** Same request, ignoring key order and surrounding whitespace in strings. */
+function sameInput(a: any, b: any): boolean {
+  const norm = (v: any): any => Array.isArray(v) ? v.map(norm) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map(k => [k, norm(v[k])])) : typeof v === "string" ? v.trim() : v;
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
+
+/** "Bookings (MCP server)", but just "Email (Resend)" when the label already is the app's name. */
+const named = (label: string, app: string) => (label === app ? label : `${label} (${app})`);

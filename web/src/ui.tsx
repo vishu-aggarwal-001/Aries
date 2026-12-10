@@ -31,6 +31,7 @@ const P: Record<string, string> = {
   docs: "M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5",
   billing: "M3 7h18v10H3zM3 11h18M7 15h3",
   out: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10",
+  book: "M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5zM20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5zM6.5 8h2.5M6.5 11h2.5M15 8h2.5M15 11h2.5",
 };
 export const Icon = ({ name, size }: { name: string; size?: number }) => (
   <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={name === "more" ? 3 : 1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -161,3 +162,11 @@ export function Markdown({ text }: { text: string }) {
   }
   return <div className="md">{out}</div>;
 }
+
+/** Shown to invited members on screens only the owner can change. */
+export const OwnerOnly = ({ b, what }: { b: any; what: string }) =>
+  b.role === "owner" ? null : <div className="card small" style={{ background: "var(--surface2)", marginTop: 12 }}>Only the business owner can {what}. You can see everything here.</div>;
+export const isOwner = (b: any) => b.role === "owner";
+/** Disables every control inside for members; owners see it unchanged. */
+export const OwnerControls = ({ b, children }: { b: any; children: any }) =>
+  <fieldset disabled={b.role !== "owner"} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>{children}</fieldset>;

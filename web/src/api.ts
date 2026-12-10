@@ -38,7 +38,8 @@ function useKey(key: string, path: string | null) {
 }
 
 export const useCatalog = () => useKey("catalog", "/api/catalog").data;
-export const useMe = () => useKey("me", "/api/me");
+// Signed-out visitors (the landing page) must not ask: a 401 here would bounce them to the login screen.
+export const useMe = () => useKey("me", auth.token ? "/api/me" : null);
 export const reloadMe = () => load("me", "/api/me");
 
 /** A business snapshot that stays live via server-sent events. */

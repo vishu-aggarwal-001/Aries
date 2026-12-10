@@ -1,9 +1,9 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { randomBytes } from "node:crypto";
-import { bus, type Repo } from "./db.ts";
+import { bus, lastEvents, latestEventId, runEvents, type Repo } from "./db.ts";
 import {
-  BOARD, CATEGORIES, MODEL_LIST, State, addComment, agentByRef, ceoOf, createTask, fire, hire, log, newId, now, resolveApproval,
+  BOARD, CATEGORIES, MODEL_LIST, PLAYBOOK_MAX, MEMORY_MAX, State, addComment, agentByRef, ceoOf, createTask, fire, hire, log, newId, now, resolveApproval,
   updateTask, upsertOrders, upsertProducts, commerceTriggers, Order,
 } from "./model.ts";
 import { TEMPLATES, foundState } from "./templates.ts";
@@ -15,16 +15,17 @@ import { issueToken, login, signup, verifyShopifyHmac, verifyStripeSig, verifyTo
 import { PLANS, TRIAL_DAYS, billingInfo, planOf } from "./plans.ts";
 
 type Vars = { Variables: { uid: string; bid: string; role: string } };
-export interface Deps { repo: Repo; conns: Connections; engine: Engine; publicUrl?: string }
+/** inlineRuns: this process runs agents itself (ARIES_ROLE=all). A web-only process asks the workers instead. */
+export interface Deps { repo: Repo; conns: Connections; engine: Engine; publicUrl?: string; inlineRuns?: boolean }
 
 const bad = (msg: string, status = 400) => { const e: any = new Error(msg); e.status = status; return e; };
 
-export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_URL ?? "http://localhost:8787" }: Deps) {
+export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_URL ?? "http://localhost:8787", inlineRuns = true }: Deps) {
   const db = repo.db;
   const app = new Hono<Vars>();
 
   app.onError((err: any, c) => c.json({ error: err.message ?? "Something went wrong" }, err.status ?? (err.name === "HttpError" ? 502 : 400)));
-  app.get("/api/health", c => c.json({ ok: true }));
+  app.get("/api/health", async c => { const h = await health(db); return c.json(h, h.ok ? 200 : 503); });
 
   // ---------------- public ----------------
   app.post("/api/auth/signup", async c => {
@@ -64,7 +65,8 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
       const others = (await db.query("SELECT 1 FROM members WHERE business_id=$1 AND user_id<>$2 AND role='owner'", [business_id, uid])).rows.length;
       if (others) continue;
       await repo.mutate(business_id, s => { s.running = false; }).catch(() => {});
-      for (const t of ["secrets", "members", "oauth_states"]) await db.query(`DELETE FROM ${t} WHERE business_id=$1`, [business_id]);
+      for (const t of ["secrets", "members", "oauth_states", "run_events"]) await db.query(`DELETE FROM ${t} WHERE business_id=$1`, [business_id]);
+      await db.query("DELETE FROM leases WHERE key LIKE $1", [`run:${business_id}:%`]);
       await db.query("DELETE FROM businesses WHERE id=$1", [business_id]);
     }
     await db.query("DELETE FROM members WHERE user_id=$1", [uid]);
@@ -105,17 +107,38 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
 
   B.get("/", async c => {
     const row = (await repo.get(c.get("bid")))!;
-    return c.json({ id: row.id, version: row.version, state: row.state, billing: billingInfo(row), live: engine.liveAgents(row.id), role: c.get("role"),
+    const running = row.state.runs.filter(r => r.status === "running");
+    const last = await lastEvents(db, row.id, running.map(r => r.id));
+    return c.json({ id: row.id, version: row.version, state: row.state, billing: billingInfo(row), live: await engine.liveAgents(row.id), role: c.get("role"),
+      liveRuns: running.map(r => ({ id: r.id, agentId: r.agentId, last: last[r.id] ?? null })),
       tools: boundTools(row.state).map(t => ({ name: t.apiName, connection: t.conn.id, tool: t.spec.name, category: t.spec.category })) });
   });
 
   B.get("/events", c => streamSSE(c, async stream => {
     const bid = c.get("bid"); let alive = true;
     const on = (v: number) => { void stream.writeSSE({ event: "change", data: String(v) }); };
-    bus.on(bid, on);
+    bus.on(bid, on); // instant for changes made in this process
     stream.onAbort(() => { alive = false; bus.off(bid, on); });
-    while (alive) { await stream.writeSSE({ event: "ping", data: JSON.stringify({ live: engine.liveAgents(bid) }) }); await stream.sleep(5000); }
+    // Changes made by other processes (separate workers) are found by polling two cheap numbers.
+    let seen = "";
+    for (let i = 0; alive; i++) {
+      if (!inlineRuns) { // a single process hears every change on the bus; only split deployments need to poll
+        const v = (await db.query("SELECT version FROM businesses WHERE id=$1", [bid])).rows[0]?.version;
+        const mark = `${v}:${await latestEventId(db, bid)}`;
+        if (seen && mark !== seen) on(Number(v));
+        seen = mark;
+      }
+      if (i % 3 === 0) await stream.writeSSE({ event: "ping", data: JSON.stringify({ live: await engine.liveAgents(bid) }) });
+      await stream.sleep(2000);
+    }
   }));
+
+  B.get("/runs/:rid", async c => {
+    const row = (await repo.get(c.get("bid")))!; const run = row.state.runs.find(r => r.id === c.req.param("rid"));
+    if (!run) throw bad("Check-in not found", 404);
+    const events = run.events?.length ? run.events : (await runEvents(db, row.id, run.id)).map(({ kind, text, ts }) => ({ kind, text, ts }));
+    return c.json({ run: { ...run, events: undefined }, events });
+  });
 
   B.post("/running", async c => {
     const { running } = await c.req.json();
@@ -129,6 +152,11 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
     const b = await c.req.json();
     await mut(c, s => {
       if (b.name) s.name = String(b.name).slice(0, 120); if (b.goal) s.goal = String(b.goal).slice(0, 2000);
+      if (b.playbook != null) {
+        const pb = String(b.playbook).trim(); if (pb.length > PLAYBOOK_MAX) throw bad(`The playbook can be up to ${PLAYBOOK_MAX.toLocaleString()} characters`);
+        // No wake-ups: every agent sees the new playbook at its next check-in, and waking the whole crew per edit costs money.
+        s.playbook = pb;
+      }
       if (b.policies) for (const k of CATEGORIES.map(x => x.key)) if (b.policies[k]) {
         const p = b.policies[k]; s.policies[k] = { mode: ["auto", "ask", "never"].includes(p.mode) ? p.mode : s.policies[k].mode, autoLimitUsd: Math.max(0, Number(p.autoLimitUsd ?? s.policies[k].autoLimitUsd) || 0) };
       }
@@ -167,11 +195,11 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
 
   // approvals
   B.post("/approvals/:aid", async c => {
-    const { approve, note } = await c.req.json(); const aid = c.req.param("aid");
+    const { approve, note, edits } = await c.req.json(); const aid = c.req.param("aid");
     const ap = (await repo.get(c.get("bid")))!.state.approvals.find(a => a.id === aid);
     if (!ap || ap.status !== "pending") throw bad("Already decided", 409);
     if (["action", "budget", "hire"].includes(ap.type) && c.get("role") !== "owner") throw bad("Only the business owner can approve spending, hires and actions", 403);
-    if (ap.type === "action") await conns.decide(c.get("bid"), aid, !!approve, String(note ?? ""));
+    if (ap.type === "action") await conns.decide(c.get("bid"), aid, !!approve, String(note ?? ""), edits && typeof edits === "object" ? edits : undefined);
     else await mut(c, s => resolveApproval(s, aid, !!approve, String(note ?? "")));
     return c.json({ ok: true });
   });
@@ -191,7 +219,8 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
   B.post("/agents/:id/run", async c => {
     const bid = c.get("bid"); const row = (await repo.get(bid))!; const bill = billingInfo(row);
     if (!bill.active) throw bad(bill.reason + ". Choose a plan to continue.", 402);
-    void engine.heartbeat(bid, c.req.param("id"), "manual");
+    if (inlineRuns) void engine.heartbeat(bid, c.req.param("id"), "manual");
+    else await mut(c, s => { const a = s.agents.find(x => x.id === c.req.param("id")); if (a) { a.wake = true; a.wakeReason = (a.wakeReason + "\n• The owner asked you to check in now.").trim(); } });
     return c.json({ ok: true });
   });
 
@@ -337,10 +366,18 @@ function clientIp(c: any): string {
 
 function pick(o: any, keys: string[]) { const r: any = {}; for (const k of keys) if (o?.[k] !== undefined) r[k] = o[k]; return r; }
 function sanitizeAgent(b: any, partial = false): any {
-  const a: any = pick(b, ["name", "title", "role", "instructions", "reportsTo", "model", "budgetUsd", "heartbeatMin", "paused", "emoji"]);
+  const a: any = pick(b, ["name", "title", "role", "instructions", "reportsTo", "model", "budgetUsd", "heartbeatMin", "paused", "emoji", "memory"]);
+  if (a.memory != null) a.memory = String(a.memory).trim().slice(0, MEMORY_MAX);
   if (a.model && !MODEL_LIST.includes(a.model)) delete a.model;
   if (a.budgetUsd != null) a.budgetUsd = Math.max(0, Number(a.budgetUsd) || 0);
   if (a.heartbeatMin != null) a.heartbeatMin = Math.max(5, Number(a.heartbeatMin) || 45);
   if (!partial && (!a.name || !a.title)) throw bad("Name and title are required");
   return a;
+}
+
+/** Liveness plus a real database round-trip, for uptime monitors and load balancers. */
+export async function health(db: Repo["db"]) {
+  const t = Date.now();
+  try { await db.query("SELECT 1"); return { ok: true, db: "ok", dbMs: Date.now() - t }; }
+  catch (e: any) { return { ok: false, db: String(e?.message ?? e).slice(0, 200) }; }
 }

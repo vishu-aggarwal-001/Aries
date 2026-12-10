@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { act, ago, agentOf, modelLabel, money, nameOf, OPEN, useCatalog } from "../api.ts";
-import { Avatar, Empty, Field, Markdown, Meter, Modal, Pill, Section, useBusy } from "../ui.tsx";
+import { act, ago, agentOf, modelLabel, money, nameOf, OPEN, useCatalog, req } from "../api.ts";
+import { Avatar, Empty, Field, Markdown, Meter, Modal, Pill, Section, useBusy, Loading } from "../ui.tsx";
 import { NewTask, TaskCard } from "./Work.tsx";
 
 export function Team({ b }: { b: any }) {
@@ -21,7 +21,7 @@ export function Team({ b }: { b: any }) {
           </div>
         ))}
       </div>
-      <button className="btn fab" onClick={() => setHiring(true)}>＋ Hire</button>
+      {b.role === "owner" && <button className="btn fab" onClick={() => setHiring(true)}>＋ Hire</button>}
       {hiring && <HireModal b={b} onClose={() => setHiring(false)} />}
     </div>
   );
@@ -76,6 +76,7 @@ export function AgentPage({ b }: { b: any }) {
   const live = b.live?.includes(a.id);
   const tasks = s.tasks.filter((t: any) => t.assigneeId === a.id && OPEN.includes(t.status));
   const runs = s.runs.filter((r: any) => r.agentId === a.id).reverse();
+  const owner = b.role === "owner"; const idle = a.idleStreak ?? 0;
   return (
     <div>
       <Link to={`/b/${bid}/team`} className="small">← Crew</Link>
@@ -92,13 +93,14 @@ export function AgentPage({ b }: { b: any }) {
       </div>
       <div className="row wrap" style={{ marginTop: 12 }}>
         <button className="btn" disabled={busy || live} onClick={() => run(() => act(bid, "POST", `/agents/${a.id}/run`), `${a.name} is on it`)}>{live ? "Working…" : "⚡ Run now"}</button>
-        <button className="btn quiet" onClick={() => run(() => act(bid, "PATCH", `/agents/${a.id}`, { paused: !a.paused }))}>{a.paused ? "Resume" : "Pause"}</button>
+        {owner && <button className="btn quiet" onClick={() => run(() => act(bid, "PATCH", `/agents/${a.id}`, { paused: !a.paused }))}>{a.paused ? "Resume" : "Pause"}</button>}
         <button className="btn quiet" onClick={() => setAssign(true)}>Assign a task</button>
-        <button className="btn quiet" onClick={() => setEdit(true)}>Edit</button>
-        {a.reportsTo && <button className="btn danger" onClick={() => { if (confirm(`Let ${a.name} go? Their open work moves to their manager.`)) void run(async () => { await act(bid, "DELETE", `/agents/${a.id}`); nav(`/b/${bid}/team`); }); }}>Let go</button>}
+        {owner && <button className="btn quiet" onClick={() => setEdit(true)}>Edit</button>}
+        {owner && a.reportsTo && <button className="btn danger" onClick={() => { if (confirm(`Let ${a.name} go? Their open work moves to their manager.`)) void run(async () => { await act(bid, "DELETE", `/agents/${a.id}`); nav(`/b/${bid}/team`); }); }}>Let go</button>}
       </div>
-      <p className="small muted">{modelLabel(a.model)} · checks in every {a.heartbeatMin} min when there's work · last {ago(a.lastHeartbeat)}</p>
+      <p className="small muted">{modelLabel(a.model)} · checks in every {a.heartbeatMin * 2 ** Math.min(idle, 4)} min when there's work{idle ? " (slowed down: recent check-ins found nothing to do)" : ""} · last {ago(a.lastHeartbeat)}</p>
       {a.instructions && <><Section title="Instructions" /><div className="card small">{a.instructions}</div></>}
+      <AgentNotes b={b} a={a} owner={owner} />
       <Section title={`Open work (${tasks.length})`} />
       <div className="stack">{tasks.map((t: any) => <TaskCard key={t.id} s={s} t={t} bid={bid} />)}</div>
       <Section title="Check-ins" />
@@ -124,7 +126,15 @@ export function RunRow({ s, r, bid, showAgent }: any) {
 export function RunPage({ b }: { b: any }) {
   const { rid } = useParams(); const s = b.state; const r = s.runs.find((x: any) => x.id === rid);
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (r?.status === "running") end.current?.scrollIntoView({ behavior: "smooth" }); }, [r?.events.length]);
+  // Steps live server-side in their own table; refetch whenever the live business snapshot changes.
+  const [events, setEvents] = useState<any[] | null>(null);
+  const live = b.liveRuns?.find((x: any) => x.id === rid)?.last?.text;
+  useEffect(() => {
+    let gone = false;
+    req("GET", `/api/b/${b.id}/runs/${rid}`).then(d => { if (!gone) setEvents(d.events); }).catch(() => { if (!gone) setEvents([]); });
+    return () => { gone = true; };
+  }, [b.id, rid, r?.status, r?.endedAt, live]);
+  useEffect(() => { if (r?.status === "running") end.current?.scrollIntoView({ behavior: "smooth" }); }, [events?.length]);
   if (!r) return <Empty>Check-in not found.</Empty>;
   const icon: any = { think: ["●", "var(--text)"], tool: ["▸", "var(--gold)"], result: ["↳", "var(--faint)"], search: ["⌕", "var(--ice)"], error: ["!", "var(--red)"] };
   return (
@@ -134,7 +144,8 @@ export function RunPage({ b }: { b: any }) {
       <div className="row small"><Pill color={r.status === "ok" ? "var(--green)" : r.status === "error" ? "var(--red)" : "var(--molten)"}>{r.status}</Pill><span className="muted">{money(r.costUsd)} · {Math.round(r.inTok / 1000)}k in / {Math.round(r.outTok / 1000)}k out · {ago(r.startedAt)}</span></div>
       <Section title="Why they woke up" /><div className="card small" style={{ whiteSpace: "pre-wrap" }}>{r.reason}</div>
       <Section title="What they did" />
-      <div className="stack">{r.events.map((e: any, i: number) => (
+      {events === null && <Loading />}
+      <div className="stack">{(events ?? []).map((e: any, i: number) => (
         <div key={i} className="row" style={{ alignItems: "flex-start" }}>
           <span aria-hidden style={{ width: 20, flex: "none", textAlign: "center", fontWeight: 800, color: (icon[e.kind] ?? ["", ""])[1], fontSize: e.kind === "think" ? 9 : 15, lineHeight: "22px" }}>{(icon[e.kind] ?? ["•"])[0]}</span>
           {e.kind === "think" ? <div className="grow"><Markdown text={e.text} /></div>
@@ -145,4 +156,21 @@ export function RunPage({ b }: { b: any }) {
       <div ref={end} />
     </div>
   );
+}
+
+/** The agent's own working notes. The owner can correct or clear them. */
+function AgentNotes({ b, a, owner }: { b: any; a: any; owner: boolean }) {
+  const [edit, setEdit] = useState<string | null>(null); const [busy, run] = useBusy();
+  return <>
+    <Section title="Notes" action={owner && edit === null ? <button className="btn ghost sm" onClick={() => setEdit(a.memory ?? "")}>{a.memory ? "Edit" : "Add"}</button> : undefined} />
+    {edit !== null ? (
+      <div className="card stack">
+        <textarea className="input" style={{ minHeight: 140 }} value={edit} maxLength={4000} onChange={e => setEdit(e.target.value)} aria-label={`${a.name}'s notes`} />
+        <div className="row"><span className="grow tiny muted">{edit.length} / 4,000 · {a.name} reads these at every check-in</span>
+          <button className="btn ghost sm" onClick={() => setEdit(null)}>Cancel</button>
+          <button className="btn sm" disabled={busy} onClick={() => run(async () => { await act(b.id, "PATCH", `/agents/${a.id}`, { memory: edit }); setEdit(null); }, "Notes saved")}>Save</button></div>
+      </div>
+    ) : a.memory ? <div className="card small" style={{ whiteSpace: "pre-wrap" }}>{a.memory}</div>
+      : <p className="small muted">{a.name} hasn't written notes yet. Agents keep notes on decisions, customer preferences and what they're waiting on.</p>}
+  </>;
 }

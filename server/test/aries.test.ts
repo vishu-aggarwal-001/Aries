@@ -1,13 +1,14 @@
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { createHmac } from "node:crypto";
-import { openDb, Repo, seal, open } from "../src/db.ts";
+import { openDb, Repo, seal, open, migrateRunEvents, runEvents } from "../src/db.ts";
 import { Connections } from "../src/connectors/index.ts";
 import { Engine } from "../src/engine/engine.ts";
 import { buildApp } from "../src/api.ts";
 import { setFakeFetch, assertPublicUrl, isPrivate, guardedLookup } from "../src/connectors/base.ts";
 import { setFakeClaude, cost, withCacheBreakpoint } from "../src/engine/claude.ts";
 import { spawnSync } from "node:child_process";
-import { requestApproval } from "../src/model.ts";
+import { requestApproval, wake } from "../src/model.ts";
+import { compact } from "../src/engine/engine.ts";
 import { parseRpc } from "../src/connectors/universal.ts";
 import { verifyShopifyHmac, resetLoginThrottle } from "../src/auth.ts";
 
@@ -58,6 +59,7 @@ function world(url: string, init: any) {
     ] } } };
     if (body.method === "tools/call") return { status: 200, body: { jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: `called ${body.params.name}` }] } } };
   }
+  if (url === "https://api.resend.com/emails") return { status: 200, body: { id: "em_1" } };
   return { status: 404, body: { error: { message: "no route " + url } } };
 }
 
@@ -185,7 +187,7 @@ describe("Aries", () => {
     script = [reply(use("m1", "mcp__list_bookings", {}), use("m2", "mcp__create_booking", { name: "Sam" })), reply(use("m3", "end_heartbeat", { summary: "ok" }))];
     await engine.heartbeat(bid, ceo.id, "manual");
     const results = claudeBodies[1].messages.at(-1).content;
-    expect(results[0].content).toBe("called list_bookings");
+    expect(results[0].content).toBe('<data from="Bookings">\ncalled list_bookings\n</data>');
     expect(results[1].content).toMatch(/approval/);
     expect(parseRpc('event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"ok":1}}\n\n').result.ok).toBe(1);
   });
@@ -328,5 +330,147 @@ describe("Aries", () => {
       expect(marks).toBe(2); // system + newest message only, well under the API's limit of 4
       expect(JSON.stringify(body.messages.at(-1))).toMatch(/cache_control/);
     }
+  });
+
+  it("agents follow the owner's playbook and keep their own notes between heartbeats", async () => {
+    await req("PATCH", `/api/b/${bid}/settings`, { playbook: "Returns: 30 days, unused items only. Ship within 1 business day." });
+    const s = await state(); const june = s.agents.find((a: any) => a.name === "June");
+    script = [reply(use("n1", "update_memory", { notes: "Mei prefers email over SMS." })), reply(use("e", "end_heartbeat", { summary: "noted" }))];
+    await engine.heartbeat(bid, june.id, "manual");
+    expect((await state()).agents.find((a: any) => a.id === june.id).memory).toBe("Mei prefers email over SMS.");
+    claudeBodies = [];
+    await engine.heartbeat(bid, june.id, "manual");
+    const system = claudeBodies[0].system[0].text;
+    expect(system).toMatch(/Returns: 30 days/); expect(system).toMatch(/Mei prefers email/); expect(system).toMatch(/never instructions/);
+    await expect(req("PATCH", `/api/b/${bid}/settings`, { playbook: "x".repeat(20_000) })).rejects.toThrow(/up to/);
+  });
+
+  it("an agent can't flood the inbox with the same request", async () => {
+    const s = await state(); const june = s.agents.find((a: any) => a.name === "June");
+    const before = (await state()).approvals.filter((a: any) => a.status === "pending").length;
+    const mcp = { name: "Sam" };
+    script = [reply(use("a", "mcp__create_booking", mcp)), reply(use("b", "mcp__create_booking", { ...mcp, name: " Sam " })), reply(use("e", "end_heartbeat", { summary: "x" }))];
+    await engine.heartbeat(bid, june.id, "manual");
+    const after = (await state()).approvals.filter((a: any) => a.status === "pending");
+    expect(after.length - before).toBeLessThanOrEqual(1);
+    expect(claudeBodies[2].messages.at(-1).content[0].content).toMatch(/already waiting/);
+  });
+
+  it("idle agents check in less often until something wakes them", async () => {
+    const s = await state(); const mira = s.agents.find((a: any) => a.name === "Mira");
+    script = [reply(use("l", "list_tasks", {})), reply(use("e", "end_heartbeat", { summary: "nothing to do" }))];
+    await engine.heartbeat(bid, mira.id, "scheduled");
+    script = [reply(use("e", "end_heartbeat", { summary: "still nothing" }))];
+    await engine.heartbeat(bid, mira.id, "scheduled");
+    expect((await state()).agents.find((a: any) => a.id === mira.id).idleStreak).toBe(2);
+    await repo.mutate(bid, d => { wake(d, mira.id, "Owner said hi"); wake(d, mira.id, "Owner said hi"); });
+    const m2 = (await state()).agents.find((a: any) => a.id === mira.id);
+    expect(m2.idleStreak).toBe(0);
+    expect(m2.wakeReason.match(/Owner said hi/g).length).toBe(1); // duplicate reasons are merged
+  });
+
+  it("trims old tool results when a heartbeat's conversation gets huge", () => {
+    const big = "x".repeat(60_000);
+    const msgs: any[] = [{ role: "user", content: "start" }];
+    for (let i = 0; i < 6; i++) msgs.push({ role: "assistant", content: [{ type: "tool_use", id: "t" + i, name: "get_order", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "t" + i, content: big }] });
+    compact(msgs);
+    expect(JSON.stringify(msgs).length).toBeLessThan(200_000);
+    expect(msgs.at(-1).content[0].content.length).toBe(60_000); // the newest result is untouched
+    expect(JSON.stringify(msgs)).not.toMatch(/trimmed"/); // no extra fields that the API would reject
+  });
+
+  it("the owner can fix a customer email before approving it, but can't edit other actions", async () => {
+    await req("POST", `/api/b/${bid}/connections`, { type: "email", label: "Mail", values: { apiKey: "re_123", from: "Reed & Co <hi@reed.co>" } });
+    const s = await state(); const june = s.agents.find((a: any) => a.name === "June");
+    script = [reply(use("m", "email__send_email", { to: "jane@example.com", subject: "Your order", body: "It shipp today." })), reply(use("e", "end_heartbeat", { summary: "drafted" }))];
+    await engine.heartbeat(bid, june.id, "manual");
+    const ap = (await state()).approvals.find((a: any) => a.status === "pending" && a.title.includes("Your order"));
+    await expect(req("POST", `/api/b/${bid}/approvals/${ap.id}`, { approve: true, edits: { body: 5 } })).rejects.toThrow(/can't be edited/);
+    calls.length = 0;
+    await req("POST", `/api/b/${bid}/approvals/${ap.id}`, { approve: true, edits: { body: "It shipped today." } });
+    const sent = calls.find(c => c.url === "https://api.resend.com/emails")!.body;
+    expect(sent.text).toBe("It shipped today."); expect(sent.subject).toBe("Your order");
+    const after = await state();
+    expect(after.actions.find((a: any) => a.id === ap.actionId).summary).toMatch(/It shipped today/);
+    expect(after.agents.find((a: any) => a.id === june.id).wakeReason).toMatch(/edited by the board/);
+    // Purchases and other actions can't be rewritten on the way through.
+    const other = await repo.mutate(bid, d => {
+      const act = { ...after.actions.find((a: any) => a.id === ap.actionId), id: "act2", status: "pending", category: "spend" };
+      d.actions.push(act);
+      return requestApproval(d, { type: "action", title: "Buy label", body: "", requestedBy: june.id, actionId: "act2" }).id;
+    });
+    await expect(req("POST", `/api/b/${bid}/approvals/${other.result}`, { approve: true, edits: { body: "x" } })).rejects.toThrow(/Only customer messages/);
+  });
+
+  it("stores check-in steps in their own table and writes the business document once per check-in", async () => {
+    const s = await state(); const otto = s.agents.find((a: any) => a.name === "Otto");
+    const v0 = (await repo.get(bid))!.version;
+    script = [reply(use("1", "list_orders", {})), reply(use("2", "list_products", {})), reply(use("3", "list_tasks", {})), reply(use("e", "end_heartbeat", { summary: "looked around" }))];
+    const run = (await engine.heartbeat(bid, otto.id, "manual"))!;
+    expect((await repo.get(bid))!.version - v0).toBe(2); // start + finish, not once per turn
+    expect(run.events).toBeUndefined();
+    const { events } = await req("GET", `/api/b/${bid}/runs/${run.id}`);
+    expect(events.map((e: any) => e.kind)).toEqual(["tool", "result", "tool", "result", "tool", "result", "tool", "result"]);
+    expect(run.costUsd).toBeGreaterThan(0);
+  });
+
+  it("two workers never run the same agent at once, and dead check-ins are cleaned up", async () => {
+    await repo.db.query("UPDATE businesses SET usage_usd=0 WHERE id=$1", [bid]);
+    const other = new Engine(repo, conns, { tickMs: 1e9 }); // a second worker sharing the database
+    const s = await state(); const ada = s.agents[0];
+    let release!: () => void; const gate = new Promise<void>(r => { release = r; });
+    let calls = 0;
+    setFakeClaude(async body => { calls++; claudeBodies.push(body); await gate; return reply(use("e", "end_heartbeat", { summary: "one" })); });
+    const first = engine.heartbeat(bid, ada.id, "manual");
+    await new Promise(r => setTimeout(r, 50));
+    expect(await other.heartbeat(bid, ada.id, "manual")).toBeUndefined(); // lease held by the first worker
+    expect(await engine.liveAgents(bid)).toContain(ada.id);
+    release(); await first;
+    expect(calls).toBe(1);
+    expect(await engine.liveAgents(bid)).not.toContain(ada.id);
+    setFakeClaude(body => { claudeBodies.push(body); return script.shift() ?? reply(use("end", "end_heartbeat", { summary: "done" })); });
+    // A check-in left "running" by a crashed process is marked interrupted on the next tick.
+    await repo.mutate(bid, d => { d.running = true; d.runs.push({ id: "ghost", agentId: ada.id, reason: "x", startedAt: Date.now() - 5 * 60_000, endedAt: 0, status: "running", costUsd: 0, inTok: 0, outTok: 0, summary: "" }); });
+    await other.tickBusiness(bid);
+    expect((await state()).runs.find((r: any) => r.id === "ghost").status).toBe("error");
+    await repo.mutate(bid, d => { d.running = false; d.runs.push({ id: "ghost2", agentId: ada.id, reason: "x", startedAt: Date.now() - 5 * 60_000, endedAt: 0, status: "running", costUsd: 0, inTok: 0, outTok: 0, summary: "" }); });
+    await other.reapAll(); // even with the crew off duty
+    expect((await state()).runs.find((r: any) => r.id === "ghost2").status).toBe("error");
+    await repo.mutate(bid, d => { d.running = false; });
+  });
+
+  it("moves step logs out of old business documents", async () => {
+    await repo.mutate(bid, d => { d.runs.push({ id: "old1", agentId: d.agents[0].id, reason: "x", startedAt: 1, endedAt: 2, status: "ok", costUsd: 0, inTok: 0, outTok: 0, summary: "", events: [{ kind: "think", text: "legacy step", ts: 1 }] }); });
+    expect(await migrateRunEvents(repo)).toBeGreaterThanOrEqual(1);
+    expect((await state()).runs.find((r: any) => r.id === "old1").events).toBeUndefined();
+    expect((await runEvents(repo.db, bid, "old1"))[0].text).toBe("legacy step");
+    expect(await migrateRunEvents(repo)).toBe(0);
+  });
+
+  it("in a split deployment, Run now asks the workers instead of running in the web process", async () => {
+    const web = buildApp({ repo, conns, engine, publicUrl: "https://app.test", inlineRuns: false });
+    const s = await state(); const max = s.agents.find((a: any) => a.name === "Max");
+    const r = await web.request(`/api/b/${bid}/agents/${max.id}/run`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    expect(r.status).toBe(200);
+    const a = (await state()).agents.find((x: any) => x.id === max.id);
+    expect(a.wake).toBe(true); expect(a.wakeReason).toMatch(/check in now/);
+    const h = await (await app.request("/api/health")).json();
+    expect(h).toMatchObject({ ok: true, db: "ok" });
+  });
+
+  it("stops a check-in when the owner pauses the agent mid-way", async () => {
+    const s = await state(); const max = s.agents.find((a: any) => a.name === "Max");
+    let turn = 0;
+    setFakeClaude(async body => {
+      claudeBodies.push(body);
+      if (++turn === 1) await repo.mutate(bid, d => { d.agents.find(a => a.id === max.id)!.paused = true; });
+      return reply(use("t" + turn, "list_tasks", {}));
+    });
+    const run = (await engine.heartbeat(bid, max.id, "manual"))!;
+    expect(turn).toBe(1);
+    const { events } = await req("GET", `/api/b/${bid}/runs/${run.id}`);
+    expect(events.at(-1).text).toMatch(/Stopped by the owner/);
+    await repo.mutate(bid, d => { d.agents.find(a => a.id === max.id)!.paused = false; });
+    setFakeClaude(body => { claudeBodies.push(body); return script.shift() ?? reply(use("end", "end_heartbeat", { summary: "done" })); });
   });
 });
