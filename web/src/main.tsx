@@ -11,6 +11,7 @@ import { Work, TaskPage } from "./pages/Work.tsx";
 import { Store, OrderPage } from "./pages/Store.tsx";
 import { Team, AgentPage, RunPage } from "./pages/Team.tsx";
 import { Inbox } from "./pages/Inbox.tsx";
+import { Playbook } from "./pages/Playbook.tsx";
 import { Connections } from "./pages/Connections.tsx";
 import { Rules } from "./pages/Rules.tsx";
 import { More, Ledger, Docs, DocPage, ActivityPage, Billing, Share } from "./pages/More.tsx";
@@ -20,7 +21,7 @@ const TABS = [
   { to: "team", label: "Crew", ico: "crew" }, { to: "inbox", label: "Inbox", ico: "inbox" },
 ];
 const SIDE_EXTRA = [
-  { to: "connections", label: "Connections", ico: "connections" }, { to: "rules", label: "Rules", ico: "rules" }, { to: "ledger", label: "Ledger", ico: "ledger" },
+  { to: "playbook", label: "Playbook", ico: "book" }, { to: "connections", label: "Connections", ico: "connections" }, { to: "rules", label: "Rules", ico: "rules" }, { to: "ledger", label: "Ledger", ico: "ledger" },
   { to: "docs", label: "Deliverables", ico: "docs" }, { to: "billing", label: "Plan & billing", ico: "billing" },
 ];
 
@@ -55,7 +56,7 @@ function Shell({ children }: { children: (b: any) => ReactNode }) {
             </select>
           </div>
           <span className="status"><span className={"pulse" + (s.running ? " on" : "")} />{s.running ? (data.live?.length ? `${data.live.length} working` : "On duty") : "Off duty"}</span>
-          <Switch label="Run the crew" on={s.running} onChange={v => { if (!busy) void run(() => act(bid, "POST", "/running", { running: v })); }} />
+          {data.role === "owner" && <Switch label="Run the crew" on={s.running} onChange={v => { if (!busy) void run(() => act(bid, "POST", "/running", { running: v })); }} />}
         </header>
         {!data.billing.active && (
           <div className="card hot" style={{ margin: "12px 16px 0" }}>
@@ -101,6 +102,7 @@ function App() {
         <Route path="/b/:bid/inbox" element={page(Inbox)} />
         <Route path="/b/:bid/connections" element={page(Connections)} />
         <Route path="/b/:bid/rules" element={page(Rules)} />
+        <Route path="/b/:bid/playbook" element={page(Playbook)} />
         <Route path="/b/:bid/ledger" element={page(Ledger)} />
         <Route path="/b/:bid/docs" element={page(Docs)} />
         <Route path="/b/:bid/doc/:did" element={page(DocPage)} />

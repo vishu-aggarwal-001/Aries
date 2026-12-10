@@ -172,11 +172,11 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
 
   // approvals
   B.post("/approvals/:aid", async c => {
-    const { approve, note } = await c.req.json(); const aid = c.req.param("aid");
+    const { approve, note, edits } = await c.req.json(); const aid = c.req.param("aid");
     const ap = (await repo.get(c.get("bid")))!.state.approvals.find(a => a.id === aid);
     if (!ap || ap.status !== "pending") throw bad("Already decided", 409);
     if (["action", "budget", "hire"].includes(ap.type) && c.get("role") !== "owner") throw bad("Only the business owner can approve spending, hires and actions", 403);
-    if (ap.type === "action") await conns.decide(c.get("bid"), aid, !!approve, String(note ?? ""));
+    if (ap.type === "action") await conns.decide(c.get("bid"), aid, !!approve, String(note ?? ""), edits && typeof edits === "object" ? edits : undefined);
     else await mut(c, s => resolveApproval(s, aid, !!approve, String(note ?? "")));
     return c.json({ ok: true });
   });

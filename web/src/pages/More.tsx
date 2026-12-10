@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { act, ago, agentOf, auth, money, nameOf, req, useCatalog, useMe } from "../api.ts";
-import { Avatar, Logo, Empty, Field, Loading, Markdown, Pill, Section, toast, useBusy } from "../ui.tsx";
+import { Avatar, Logo, Empty, Field, Loading, Markdown, Pill, Section, toast, useBusy, OwnerOnly } from "../ui.tsx";
 import { ActionRow } from "./Work.tsx";
 import { RunRow } from "./Team.tsx";
 
 export function More({ b }: { b: any }) {
   const items = [
-    ["connections", "⇄", "Connections", `${b.state.connections.length} apps connected`], ["rules", "⚖", "Rules & routines", "What the crew may do on its own"],
+    ["playbook", "❡", "Playbook", b.state.playbook?.trim() ? "What every agent must know" : "Teach your crew your policies"], ["connections", "⇄", "Connections", `${b.state.connections.length} apps connected`], ["rules", "⚖", "Rules & routines", "What the crew may do on its own"],
     ["ledger", "≣", "Ledger", "Every real-world action, with results"], ["docs", "❏", "Deliverables", `${b.state.docs.length} documents`],
     ["activity", "◷", "Activity & check-ins", "Everything that happened"], ["billing", "◈", "Plan & billing", b.billing.label],
   ];
@@ -17,7 +17,7 @@ export function More({ b }: { b: any }) {
       <div className="stack" style={{ marginTop: 14 }}>
         {items.map(([to, ico, t, sub]) => <Link key={to} to={`/b/${b.id}/${to}`} className="card click row" style={{ color: "inherit" }}><span style={{ fontSize: 20, width: 28, color: "var(--molten)" }}>{ico}</span><div className="grow"><b>{t}</b><div className="small muted">{sub}</div></div>›</Link>)}
         <Invite b={b} />
-        <button className="btn ghost block" onClick={() => req("GET", `/api/b/${b.id}/export`).then(d => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 1)], { type: "application/json" })); a.download = `${b.state.name}.aries.json`; a.click(); })}>Export business data</button>
+        {b.role === "owner" && <button className="btn ghost block" onClick={() => req("GET", `/api/b/${b.id}/export`).then(d => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 1)], { type: "application/json" })); a.download = `${b.state.name}.aries.json`; a.click(); })}>Export business data</button>}
         <button className="btn ghost block" onClick={() => { auth.set(""); location.href = "/login"; }}>Sign out</button>
         <button className="btn danger block" onClick={async () => {
           if (!confirm("Delete your Aries account? Businesses you own alone, their crews, data and connections are permanently deleted.")) return;
@@ -104,11 +104,12 @@ export function Billing({ b }: { b: any }) {
   return (
     <div>
       <h1>Plan & billing</h1>
+      <OwnerOnly b={b} what="change the plan" />
       {ok && <div className="card hot" style={{ margin: "12px 0" }}>Thanks! Your plan is being activated; this page updates in a moment.</div>}
       <div className="card" style={{ margin: "12px 0" }}>
         <div className="row"><b className="grow">{bill.label}</b>{bill.active ? <Pill color="var(--green)">active</Pill> : <Pill color="var(--red)">{bill.reason}</Pill>}</div>
         <div className="small muted" style={{ marginTop: 6 }}>AI credit used this period: {money(bill.usageUsd)} of {money(bill.creditUsd)} · renews {new Date(bill.periodEnds).toLocaleDateString()}</div>
-        {bill.plan !== "trial" && <button className="btn quiet sm" style={{ marginTop: 10 }} disabled={busy} onClick={() => run(async () => { const r = await act(b.id, "POST", "/billing/portal"); location.href = r.url; })}>Manage subscription</button>}
+        {bill.plan !== "trial" && b.role === "owner" && <button className="btn quiet sm" style={{ marginTop: 10 }} disabled={busy} onClick={() => run(async () => { const r = await act(b.id, "POST", "/billing/portal"); location.href = r.url; })}>Manage subscription</button>}
       </div>
       {/* Google Play: no external purchase flows inside the Android app. Plans are managed on the web. */}
       {navigator.userAgent.includes("AriesAndroid") ? <div className="card small muted">Plans are managed on the Aries website from your computer.</div> :
@@ -117,7 +118,7 @@ export function Billing({ b }: { b: any }) {
           <div className="row"><h2 className="grow">{p.label}</h2><b style={{ fontSize: 20 }}>${p.priceUsd}<span className="small muted">/mo</span></b></div>
           <div className="small muted">{p.blurb}</div>
           <ul className="small" style={{ margin: "8px 0", paddingLeft: 18 }}><li>Up to {p.agents} crew members</li><li>{p.businesses} business{p.businesses > 1 ? "es" : ""}</li><li>All connections, rules and routines</li><li>Includes a generous monthly AI allowance</li></ul>
-          {p.key !== bill.plan && <button className="btn block" disabled={busy} onClick={() => run(async () => { const r = await act(b.id, "POST", "/billing/checkout", { plan: p.key }); location.href = r.url; })}>Choose {p.label}</button>}
+          {p.key !== bill.plan && b.role === "owner" && <button className="btn block" disabled={busy} onClick={() => run(async () => { const r = await act(b.id, "POST", "/billing/checkout", { plan: p.key }); location.href = r.url; })}>Choose {p.label}</button>}
         </div>
       ))}</div>}
     </div>

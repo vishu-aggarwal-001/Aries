@@ -59,6 +59,7 @@ function world(url: string, init: any) {
     ] } } };
     if (body.method === "tools/call") return { status: 200, body: { jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: `called ${body.params.name}` }] } } };
   }
+  if (url === "https://api.resend.com/emails") return { status: 200, body: { id: "em_1" } };
   return { status: 404, body: { error: { message: "no route " + url } } };
 }
 
@@ -376,5 +377,28 @@ describe("Aries", () => {
     expect(JSON.stringify(msgs).length).toBeLessThan(200_000);
     expect(msgs.at(-1).content[0].content.length).toBe(60_000); // the newest result is untouched
     expect(JSON.stringify(msgs)).not.toMatch(/trimmed"/); // no extra fields that the API would reject
+  });
+
+  it("the owner can fix a customer email before approving it, but can't edit other actions", async () => {
+    await req("POST", `/api/b/${bid}/connections`, { type: "email", label: "Mail", values: { apiKey: "re_123", from: "Reed & Co <hi@reed.co>" } });
+    const s = await state(); const june = s.agents.find((a: any) => a.name === "June");
+    script = [reply(use("m", "email__send_email", { to: "jane@example.com", subject: "Your order", body: "It shipp today." })), reply(use("e", "end_heartbeat", { summary: "drafted" }))];
+    await engine.heartbeat(bid, june.id, "manual");
+    const ap = (await state()).approvals.find((a: any) => a.status === "pending" && a.title.includes("Your order"));
+    await expect(req("POST", `/api/b/${bid}/approvals/${ap.id}`, { approve: true, edits: { body: 5 } })).rejects.toThrow(/can't be edited/);
+    calls.length = 0;
+    await req("POST", `/api/b/${bid}/approvals/${ap.id}`, { approve: true, edits: { body: "It shipped today." } });
+    const sent = calls.find(c => c.url === "https://api.resend.com/emails")!.body;
+    expect(sent.text).toBe("It shipped today."); expect(sent.subject).toBe("Your order");
+    const after = await state();
+    expect(after.actions.find((a: any) => a.id === ap.actionId).summary).toMatch(/It shipped today/);
+    expect(after.agents.find((a: any) => a.id === june.id).wakeReason).toMatch(/edited by the board/);
+    // Purchases and other actions can't be rewritten on the way through.
+    const other = await repo.mutate(bid, d => {
+      const act = { ...after.actions.find((a: any) => a.id === ap.actionId), id: "act2", status: "pending", category: "spend" };
+      d.actions.push(act);
+      return requestApproval(d, { type: "action", title: "Buy label", body: "", requestedBy: june.id, actionId: "act2" }).id;
+    });
+    await expect(req("POST", `/api/b/${bid}/approvals/${other.result}`, { approve: true, edits: { body: "x" } })).rejects.toThrow(/Only customer messages/);
   });
 });

@@ -21,7 +21,7 @@ export function Team({ b }: { b: any }) {
           </div>
         ))}
       </div>
-      <button className="btn fab" onClick={() => setHiring(true)}>＋ Hire</button>
+      {b.role === "owner" && <button className="btn fab" onClick={() => setHiring(true)}>＋ Hire</button>}
       {hiring && <HireModal b={b} onClose={() => setHiring(false)} />}
     </div>
   );
@@ -76,6 +76,7 @@ export function AgentPage({ b }: { b: any }) {
   const live = b.live?.includes(a.id);
   const tasks = s.tasks.filter((t: any) => t.assigneeId === a.id && OPEN.includes(t.status));
   const runs = s.runs.filter((r: any) => r.agentId === a.id).reverse();
+  const owner = b.role === "owner"; const idle = a.idleStreak ?? 0;
   return (
     <div>
       <Link to={`/b/${bid}/team`} className="small">← Crew</Link>
@@ -92,13 +93,14 @@ export function AgentPage({ b }: { b: any }) {
       </div>
       <div className="row wrap" style={{ marginTop: 12 }}>
         <button className="btn" disabled={busy || live} onClick={() => run(() => act(bid, "POST", `/agents/${a.id}/run`), `${a.name} is on it`)}>{live ? "Working…" : "⚡ Run now"}</button>
-        <button className="btn quiet" onClick={() => run(() => act(bid, "PATCH", `/agents/${a.id}`, { paused: !a.paused }))}>{a.paused ? "Resume" : "Pause"}</button>
+        {owner && <button className="btn quiet" onClick={() => run(() => act(bid, "PATCH", `/agents/${a.id}`, { paused: !a.paused }))}>{a.paused ? "Resume" : "Pause"}</button>}
         <button className="btn quiet" onClick={() => setAssign(true)}>Assign a task</button>
-        <button className="btn quiet" onClick={() => setEdit(true)}>Edit</button>
-        {a.reportsTo && <button className="btn danger" onClick={() => { if (confirm(`Let ${a.name} go? Their open work moves to their manager.`)) void run(async () => { await act(bid, "DELETE", `/agents/${a.id}`); nav(`/b/${bid}/team`); }); }}>Let go</button>}
+        {owner && <button className="btn quiet" onClick={() => setEdit(true)}>Edit</button>}
+        {owner && a.reportsTo && <button className="btn danger" onClick={() => { if (confirm(`Let ${a.name} go? Their open work moves to their manager.`)) void run(async () => { await act(bid, "DELETE", `/agents/${a.id}`); nav(`/b/${bid}/team`); }); }}>Let go</button>}
       </div>
-      <p className="small muted">{modelLabel(a.model)} · checks in every {a.heartbeatMin} min when there's work · last {ago(a.lastHeartbeat)}</p>
+      <p className="small muted">{modelLabel(a.model)} · checks in every {a.heartbeatMin * 2 ** Math.min(idle, 4)} min when there's work{idle ? " (slowed down: recent check-ins found nothing to do)" : ""} · last {ago(a.lastHeartbeat)}</p>
       {a.instructions && <><Section title="Instructions" /><div className="card small">{a.instructions}</div></>}
+      <AgentNotes b={b} a={a} owner={owner} />
       <Section title={`Open work (${tasks.length})`} />
       <div className="stack">{tasks.map((t: any) => <TaskCard key={t.id} s={s} t={t} bid={bid} />)}</div>
       <Section title="Check-ins" />
@@ -145,4 +147,21 @@ export function RunPage({ b }: { b: any }) {
       <div ref={end} />
     </div>
   );
+}
+
+/** The agent's own working notes. The owner can correct or clear them. */
+function AgentNotes({ b, a, owner }: { b: any; a: any; owner: boolean }) {
+  const [edit, setEdit] = useState<string | null>(null); const [busy, run] = useBusy();
+  return <>
+    <Section title="Notes" action={owner && edit === null ? <button className="btn ghost sm" onClick={() => setEdit(a.memory ?? "")}>{a.memory ? "Edit" : "Add"}</button> : undefined} />
+    {edit !== null ? (
+      <div className="card stack">
+        <textarea className="input" style={{ minHeight: 140 }} value={edit} maxLength={4000} onChange={e => setEdit(e.target.value)} aria-label={`${a.name}'s notes`} />
+        <div className="row"><span className="grow tiny muted">{edit.length} / 4,000 · {a.name} reads these at every check-in</span>
+          <button className="btn ghost sm" onClick={() => setEdit(null)}>Cancel</button>
+          <button className="btn sm" disabled={busy} onClick={() => run(async () => { await act(b.id, "PATCH", `/agents/${a.id}`, { memory: edit }); setEdit(null); }, "Notes saved")}>Save</button></div>
+      </div>
+    ) : a.memory ? <div className="card small" style={{ whiteSpace: "pre-wrap" }}>{a.memory}</div>
+      : <p className="small muted">{a.name} hasn't written notes yet. Agents keep notes on decisions, customer preferences and what they're waiting on.</p>}
+  </>;
 }

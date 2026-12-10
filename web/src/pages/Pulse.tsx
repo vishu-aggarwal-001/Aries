@@ -92,8 +92,9 @@ export function Pulse({ b }: { b: any }) {
           <div key={a.id} className="card row">
             <Avatar a={agentOf(s, a.requestedBy)} size={30} />
             <div className="grow"><div className="bold clamp2">{a.title}</div><div className="small muted">{nameOf(s, a.requestedBy)} · {ago(a.createdAt)}</div></div>
-            {a.type !== "question" && <button className="btn sm" disabled={busy} onClick={() => run(() => act(bid, "POST", `/approvals/${a.id}`, { approve: true }))}>Approve</button>}
-            <button className="btn ghost sm" onClick={() => nav(`/b/${bid}/inbox`)}>Open</button>
+            {/* Emails, purchases, hires and budgets are read in the inbox first; only reviews get a one-tap approve here. */}
+            {a.type === "review" && <button className="btn sm" disabled={busy} onClick={() => run(() => act(bid, "POST", `/approvals/${a.id}`, { approve: true }), "Approved")}>Approve</button>}
+            <button className={"btn sm" + (a.type === "review" ? " ghost" : "")} onClick={() => nav(`/b/${bid}/inbox`)}>{a.type === "review" ? "Open" : "Review"}</button>
           </div>
         ))}</div>
       </>}

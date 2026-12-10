@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { act, ago, nameOf, useCatalog } from "../api.ts";
-import { Field, Loading, Modal, Section, Switch, useBusy } from "../ui.tsx";
+import { Field, Loading, Modal, OwnerControls, OwnerOnly, Section, Switch, useBusy } from "../ui.tsx";
 
 export function Rules({ b }: { b: any }) {
   const s = b.state; const cat = useCatalog(); const [busy, run] = useBusy(); const [routine, setRoutine] = useState(false);
@@ -11,6 +11,8 @@ export function Rules({ b }: { b: any }) {
     <div>
       <h1>Rules</h1>
       <p className="muted">What your crew may do on its own, and what needs your OK. Lookups are always allowed.</p>
+      <OwnerOnly b={b} what="change the rules" />
+      <OwnerControls b={b}>
       <Section title="Real-world actions" />
       <div className="stack">{cat.categories.map((c: any) => {
         const p = s.policies[c.key];
@@ -50,6 +52,7 @@ export function Rules({ b }: { b: any }) {
           <button className="btn ghost sm" onClick={() => run(() => act(b.id, "DELETE", `/routines/${r.id}`))}>✕</button>
         </div>
       ))}</div>
+      </OwnerControls>
       {routine && <RoutineModal b={b} onClose={() => setRoutine(false)} />}
     </div>
   );
