@@ -1,5 +1,7 @@
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { lookup as dnsLookup, type LookupAddress } from "node:dns";
+import { BlockList, isIP } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
 import type { Category, Connection, Order, Product, State } from "../model.ts";
 
 export interface Field { key: string; label: string; secret?: boolean; placeholder?: string; help?: string; optional?: boolean; multiline?: boolean }
@@ -41,8 +43,15 @@ export async function http(url: string, init: RequestInit & { json?: any; form?:
     const text = typeof r.body === "string" ? r.body : JSON.stringify(r.body);
     return finish(url, r.status, text, new Headers(r.headers ?? {}));
   }
-  if (init.userUrl) await assertPublicUrl(url);
-  const res = await fetch(url, { ...req, redirect: init.userUrl ? "manual" : "follow", signal: AbortSignal.timeout(init.timeoutMs ?? 45_000) });
+  const signal = AbortSignal.timeout(init.timeoutMs ?? 45_000);
+  if (init.userUrl) {
+    // Check the URL now, then check every address again at connect time (stops DNS rebinding:
+    // a host that resolves to a public IP for the check and a private one for the request).
+    await assertPublicUrl(url);
+    const res = await undiciFetch(url, { ...(req as any), redirect: "manual", signal, dispatcher: safeAgent() });
+    return finish(url, res.status, await res.text(), res.headers as unknown as Headers);
+  }
+  const res = await fetch(url, { ...req, redirect: "follow", signal });
   return finish(url, res.status, await res.text(), res.headers);
 }
 
@@ -70,16 +79,69 @@ export async function assertPublicUrl(raw: string) {
   const u = new URL(raw);
   const allowHttp = process.env.ALLOW_HTTP_CONNECTORS === "1";
   if (u.protocol !== "https:" && !(allowHttp && u.protocol === "http:")) throw new Error("Only https:// URLs are allowed");
-  const host = u.hostname.replace(/^\[|\]$/g, "");
-  if (/^(localhost|.*\.local|.*\.internal|metadata\.google\.internal)$/i.test(host)) throw new Error("That address is not allowed");
+  const host = u.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (/^(localhost|.*\.localhost|.*\.local|.*\.internal|.*\.home\.arpa)$/i.test(host)) throw new Error("That address is not allowed");
   const addrs = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  if (!addrs.length) throw new Error("That address could not be found");
   for (const { address } of addrs) if (isPrivate(address)) throw new Error("That address points to a private network");
 }
-function isPrivate(ip: string) {
-  if (ip.includes(":")) return ip === "::1" || /^f[cd]|^fe80|^::ffff:(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(ip);
-  const [a, b] = ip.split(".").map(Number);
-  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+
+// Every range that is not ordinary public internet (RFC 6890 special-purpose registries).
+const BLOCKED = new BlockList();
+for (const [net, bits] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+  ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15],
+  ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
+] as const) BLOCKED.addSubnet(net, bits, "ipv4");
+for (const [net, bits] of [
+  ["::", 128], ["::1", 128], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23], ["2001:db8::", 32],
+  ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+] as const) BLOCKED.addSubnet(net, bits, "ipv6");
+
+/** True for loopback, private, link-local (cloud metadata), CGNAT, multicast, reserved, and any IPv6 form of them. */
+export function isPrivate(ip: string): boolean {
+  const kind = isIP(ip);
+  if (kind === 4) return BLOCKED.check(ip, "ipv4");
+  if (kind !== 6) return true;
+  const v4 = embeddedV4(ip);
+  if (v4) return BLOCKED.check(v4, "ipv4");
+  return BLOCKED.check(ip, "ipv6");
 }
+/**
+ * The IPv4 address inside an IPv4-mapped (::ffff:a.b.c.d, ::ffff:7f00:1), IPv4-compatible (::a.b.c.d)
+ * or NAT64 (64:ff9b::a.b.c.d) IPv6 address. NAT64 is checked by its IPv4 rather than blocked outright,
+ * so connectors keep working on IPv6-only hosts.
+ */
+function embeddedV4(ip: string): string | null {
+  const g = expandV6(ip); if (!g) return null;
+  const v4 = () => `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every(x => x === 0)) return v4();
+  if (!g.slice(0, 5).every(x => x === 0) || (g[5] !== 0xffff && g[5] !== 0)) return null;
+  if (g[5] === 0 && g[6] === 0) return null; // :: and ::1 are handled as IPv6
+  return v4();
+}
+function expandV6(ip: string): number[] | null {
+  let s = ip.toLowerCase().split("%")[0];
+  const dotted = s.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (dotted) { const p = dotted[1].split(".").map(Number); s = s.slice(0, -dotted[1].length) + ((p[0] << 8) | p[1]).toString(16) + ":" + ((p[2] << 8) | p[3]).toString(16); }
+  const [l, r] = s.split("::");
+  const left = l ? l.split(":") : [], right = r !== undefined && r ? r.split(":") : [];
+  const fill = s.includes("::") ? 8 - left.length - right.length : 0;
+  const all = [...left, ...Array(fill).fill("0"), ...right].map(g => parseInt(g || "0", 16));
+  return all.length === 8 && all.every(n => n >= 0 && n <= 0xffff) ? all : null;
+}
+
+/** DNS lookup for outgoing connections to customer URLs: refuses to connect to any private address. */
+export function guardedLookup(hostname: string, opts: any, cb: (...a: any[]) => void) {
+  dnsLookup(hostname, { ...opts, all: true }, (err, addrs: LookupAddress[]) => {
+    if (err) return cb(err);
+    const bad = addrs.find(a => isPrivate(a.address));
+    if (bad || !addrs.length) return cb(Object.assign(new Error("That address points to a private network"), { code: "EBLOCKED" }));
+    if (opts?.all) cb(null, addrs); else cb(null, addrs[0].address, addrs[0].family);
+  });
+}
+let agent: Agent | undefined;
+const safeAgent = () => (agent ??= new Agent({ connect: { lookup: guardedLookup as any } }));
 
 // ---------- schema helpers ----------
 export const obj = (props: Record<string, any>, required: string[] = []) => ({ type: "object", properties: props, required });

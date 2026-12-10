@@ -32,7 +32,7 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
     return c.json({ token: await issueToken(u), user: u });
   });
   app.post("/api/auth/login", async c => {
-    const b = await c.req.json(); const u = await login(db, b.email, b.password);
+    const b = await c.req.json(); const u = await login(db, b.email, b.password, clientIp(c));
     return c.json({ token: await issueToken(u), user: u });
   });
   app.get("/api/catalog", c => c.json({
@@ -94,6 +94,14 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
     c.set("bid", bid); c.set("role", m.role); return next();
   });
   const mut = (c: any, fn: (s: State) => any) => repo.mutate(c.get("bid"), fn).then(r => r.result);
+  // Members can see everything and work on tasks, orders and reviews. Only owners can change the rules,
+  // spend money, connect apps, act through them, manage the crew, see billing or export customer data.
+  const ownerOnly = async (c: any, next: () => Promise<void>) => { if (c.get("role") !== "owner") throw bad("Only the business owner can do that", 403); return next(); };
+  for (const [method, path] of [
+    ["post", "/running"], ["patch", "/settings"], ["post", "/agents"], ["patch", "/agents/:id"], ["delete", "/agents/:id"],
+    ["post", "/connections"], ["delete", "/connections/:cid"], ["post", "/connections/:cid/refresh"], ["post", "/tools/:name"],
+    ["get", "/oauth/shopify"], ["post", "/members"], ["post", "/billing/checkout"], ["post", "/billing/portal"], ["get", "/export"],
+  ] as const) (B as any).on(method.toUpperCase(), path, ownerOnly);
 
   B.get("/", async c => {
     const row = (await repo.get(c.get("bid")))!;
@@ -162,6 +170,7 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
     const { approve, note } = await c.req.json(); const aid = c.req.param("aid");
     const ap = (await repo.get(c.get("bid")))!.state.approvals.find(a => a.id === aid);
     if (!ap || ap.status !== "pending") throw bad("Already decided", 409);
+    if (["action", "budget", "hire"].includes(ap.type) && c.get("role") !== "owner") throw bad("Only the business owner can approve spending, hires and actions", 403);
     if (ap.type === "action") await conns.decide(c.get("bid"), aid, !!approve, String(note ?? ""));
     else await mut(c, s => resolveApproval(s, aid, !!approve, String(note ?? "")));
     return c.json({ ok: true });
@@ -242,7 +251,6 @@ export function buildApp({ repo, conns, engine, publicUrl = process.env.PUBLIC_U
 
   // team members
   B.post("/members", async c => {
-    if (c.get("role") !== "owner") throw bad("Only the owner can invite", 403);
     const { email } = await c.req.json();
     const u = (await db.query("SELECT id FROM users WHERE email=$1", [String(email).trim().toLowerCase()])).rows[0];
     if (!u) throw bad("They need to create a Aries account first");
@@ -319,6 +327,12 @@ export async function applyStripeEvent(repo: Repo, ev: any) {
       await repo.db.query("UPDATE businesses SET plan_until=$1 WHERE id=$2", [now(), bid]);
       break;
   }
+}
+
+/** Behind a proxy (Fly, Render, Railway) the real client is the last hop the proxy appended; set TRUST_PROXY=1 there. */
+function clientIp(c: any): string {
+  if (process.env.TRUST_PROXY === "1") { const xf = c.req.header("x-forwarded-for"); if (xf) return xf.split(",").at(-1)!.trim(); }
+  return c.env?.incoming?.socket?.remoteAddress ?? "?";
 }
 
 function pick(o: any, keys: string[]) { const r: any = {}; for (const k of keys) if (o?.[k] !== undefined) r[k] = o[k]; return r; }

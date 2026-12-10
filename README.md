@@ -29,7 +29,7 @@ For real use: copy `.env.example` to `.env`, fill it in, then `npm start` (or `d
 ## Tests
 
 ```bash
-cd server && npm test     # end-to-end: accounts, tenancy, Shopify sync, ship-with-approval, rules, MCP, SSRF, billing
+cd server && npm test     # end-to-end: accounts, tenancy, roles, Shopify sync, ship-with-approval, rules, MCP, SSRF, login throttling, cost metering, billing
 ```
 
 ## How it works
@@ -44,6 +44,11 @@ cd server && npm test     # end-to-end: accounts, tenancy, Shopify sync, ship-wi
   inbox, or are blocked.
 - **Connectors**: Shopify (OAuth or token), WooCommerce, Stripe, Shippo, email (Resend), Zapier/Make webhooks,
   any MCP server, any REST API. Add one by implementing `ConnectorDef` in `server/src/connectors/`.
+- **People**: the owner controls rules, money, connections, the crew, billing and exports. Invited members can see
+  everything and work on tasks, orders, reviews and questions, but can't change rules or approve spending.
+- **Safety**: customer-supplied URLs (webhooks, MCP, REST) can never reach private or cloud-metadata addresses,
+  checked both before the request and again when connecting. Logins are throttled. In production the server
+  refuses to start without real `JWT_SECRET` and `SECRET_KEY` values.
 - **Billing**: plans in `server/src/plans.ts` (price and monthly AI allowance), Stripe Checkout + webhook,
   per-business usage metering with a hard stop.
 
