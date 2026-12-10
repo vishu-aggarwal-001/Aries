@@ -7,7 +7,16 @@ import { Connections } from "./connectors/index.ts";
 import { Engine } from "./engine/engine.ts";
 import { buildApp } from "./api.ts";
 
-for (const k of ["JWT_SECRET", "SECRET_KEY", "ANTHROPIC_API_KEY"]) if (!process.env[k]) console.warn(`⚠ ${k} is not set${k === "ANTHROPIC_API_KEY" ? " (agents can't run)" : " (using an insecure dev default)"}`);
+// In production a missing or weak secret would let anyone forge logins or decrypt stored credentials, so refuse to start.
+const prod = process.env.NODE_ENV === "production";
+const problems: string[] = [];
+for (const k of ["JWT_SECRET", "SECRET_KEY"]) {
+  const v = process.env[k] ?? "";
+  if (!v || /change-me/i.test(v) || v.length < 32) problems.push(`${k} must be set to a random value of at least 32 characters (try: openssl rand -hex 32)`);
+}
+if (!process.env.ANTHROPIC_API_KEY) problems.push("ANTHROPIC_API_KEY is not set, so agents can't run");
+if (prod && problems.some(p => !p.startsWith("ANTHROPIC"))) { for (const p of problems) console.error("✖ " + p); process.exit(1); }
+for (const p of problems) console.warn("⚠ " + p + (prod ? "" : " (fine for local dev)"));
 
 const db = await openDb(process.env.DATABASE_URL ?? "./data");
 const repo = new Repo(db);

@@ -4,10 +4,12 @@ import { openDb, Repo, seal, open } from "../src/db.ts";
 import { Connections } from "../src/connectors/index.ts";
 import { Engine } from "../src/engine/engine.ts";
 import { buildApp } from "../src/api.ts";
-import { setFakeFetch, assertPublicUrl } from "../src/connectors/base.ts";
-import { setFakeClaude } from "../src/engine/claude.ts";
+import { setFakeFetch, assertPublicUrl, isPrivate, guardedLookup } from "../src/connectors/base.ts";
+import { setFakeClaude, cost, withCacheBreakpoint } from "../src/engine/claude.ts";
+import { spawnSync } from "node:child_process";
+import { requestApproval } from "../src/model.ts";
 import { parseRpc } from "../src/connectors/universal.ts";
-import { verifyShopifyHmac } from "../src/auth.ts";
+import { verifyShopifyHmac, resetLoginThrottle } from "../src/auth.ts";
 
 process.env.STRIPE_WEBHOOK_SECRET = "whsec_test";
 process.env.STRIPE_PRICE_GROWTH = "price_growth";
@@ -238,5 +240,93 @@ describe("Aries", () => {
     const t = await req("POST", `/api/b/${bid}/share`, { text: "Hi, where is my order? Tracking hasn't moved." });
     const s = await state();
     expect(s.agents.find((a: any) => a.id === t.assigneeId).title).toBe("Customer Support Lead");
+  });
+
+  it("blocks every disguised form of a private address, including at connect time", async () => {
+    for (const ip of ["::ffff:127.0.0.1", "::ffff:7f00:1", "::", "::ffff:a9fe:a9fe", "0:0:0:0:0:ffff:0a00:0001", "::10.0.0.1", "64:ff9b::a9fe:a9fe", "fd12::1", "fe80::1", "198.18.0.1", "224.0.0.1", "100.100.100.200"])
+      expect(isPrivate(ip), ip).toBe(true);
+    for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"]) expect(isPrivate(ip), ip).toBe(false);
+    setFakeFetch(null);
+    for (const u of ["https://[::ffff:7f00:1]/", "https://[::ffff:a9fe:a9fe]/latest/meta-data", "https://[::]/", "https://api.localhost/", "https://127.0.0.1./"])
+      await expect(assertPublicUrl(u), u).rejects.toThrow(/private|not allowed/);
+    setFakeFetch(async (url, init) => world(url, init));
+    // A hostname that passed the first check but resolves privately when we actually connect (DNS rebinding) is refused.
+    const err = await new Promise<any>(res => guardedLookup("localhost", { all: true }, (e: any) => res(e)));
+    expect(err?.message).toMatch(/private/);
+  });
+
+  it("members can work on tasks but only the owner can change rules, money and connections", async () => {
+    const owner = token;
+    const m = await req("POST", "/api/auth/signup", { email: "staff@reed.co", password: "password123", name: "Staff" });
+    await req("POST", `/api/b/${bid}/members`, { email: "staff@reed.co" });
+    token = m.token;
+    try {
+      const t = await req("POST", `/api/b/${bid}/tasks`, { title: "Restock cork grease" });
+      await req("POST", `/api/b/${bid}/tasks/${t.id}/comments`, { body: "On it" });
+      const denied: [string, string, any][] = [
+        ["PATCH", "/settings", { policies: { spend: { mode: "auto", autoLimitUsd: 10000 } } }],
+        ["POST", "/connections", { type: "webhook", values: { url: "https://hooks.example.com/x", events: "x" } }],
+        ["POST", "/tools/shopify__fulfill_order", { input: {} }],
+        ["POST", "/agents", { name: "Eve", title: "Spender" }],
+        ["POST", "/members", { email: "staff@reed.co" }],
+        ["GET", "/export", undefined],
+        ["POST", "/billing/checkout", { plan: "scale" }],
+      ];
+      for (const [method, path, body] of denied) await expect(req(method, `/api/b/${bid}${path}`, body), path).rejects.toMatchObject({ status: 403 });
+      const ids = await repo.mutate(bid, s => ({
+        q: requestApproval(s, { type: "question", title: "Which box?", body: "Small or large?", requestedBy: s.agents[0].id }).id,
+        b: requestApproval(s, { type: "budget", title: "More money", body: "", requestedBy: s.agents[0].id, agentId: s.agents[0].id }).id,
+      }));
+      await req("POST", `/api/b/${bid}/approvals/${ids.result.q}`, { approve: true, note: "Small" });
+      await expect(req("POST", `/api/b/${bid}/approvals/${ids.result.b}`, { approve: true, note: "500" })).rejects.toMatchObject({ status: 403 });
+      expect((await state()).policies.spend.mode).not.toBe("auto");
+    } finally { token = owner; }
+  });
+
+  it("slows down password guessing", async () => {
+    resetLoginThrottle();
+    await req("POST", "/api/auth/signup", { email: "guess@x.com", password: "correct-horse", name: "G" });
+    for (let i = 0; i < 10; i++) await expect(req("POST", "/api/auth/login", { email: "guess@x.com", password: "wrong" + i })).rejects.toThrow(/Wrong/);
+    // Even the right password is refused until the window passes.
+    await expect(req("POST", "/api/auth/login", { email: "guess@x.com", password: "correct-horse" })).rejects.toMatchObject({ status: 429 });
+    resetLoginThrottle();
+    expect((await req("POST", "/api/auth/login", { email: "guess@x.com", password: "correct-horse" })).token).toBeTruthy();
+  });
+
+  it("refuses to start in production with missing or default secrets", () => {
+    const run = (env: Record<string, string>) => spawnSync(process.execPath, ["--import", "tsx", "src/index.ts"], {
+      cwd: new URL("..", import.meta.url).pathname, timeout: 20_000, encoding: "utf8",
+      env: { PATH: process.env.PATH!, NODE_ENV: "production", DATABASE_URL: "memory", PORT: "0", ...env },
+    });
+    const r = run({ JWT_SECRET: "change-me-long-random", SECRET_KEY: "" });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/JWT_SECRET/); expect(r.stderr).toMatch(/SECRET_KEY/);
+  });
+
+  it("meters AI cost exactly: long Haiku prompts, cache reads per model, web searches", () => {
+    const base = { input: 1_000_000, output: 0, cacheWrite: 0, cacheRead: 0 };
+    expect(cost("claude-haiku-5-5", { ...base, input: 50_000 })).toBeCloseTo(0.005);
+    expect(cost("claude-haiku-5-5", { ...base, input: 150_000 })).toBeCloseTo(0.075); // over 100k: $0.50/M
+    expect(cost("claude-haiku-5-5", { ...base, input: 1000, cacheRead: 120_000 })).toBeCloseTo((1000 + 120_000 * 0.1) * 0.5 / 1e6); // cache reads count toward the 100k
+    expect(cost("claude-sonnet-5-5", { ...base, input: 0, cacheRead: 1_000_000 })).toBeCloseTo(0.10);
+    expect(cost("claude-opus-5-5", { ...base, input: 0, cacheWrite: 1_000_000 })).toBeCloseTo(5);
+    expect(cost("claude-sonnet-5-5", { ...base, input: 0, webSearches: 3 })).toBeCloseTo(0.03);
+    expect(cost("some-typo-model", base)).toBeGreaterThanOrEqual(cost("claude-opus-5-5", base));
+  });
+
+  it("caches the conversation so later turns of a heartbeat are cheap", async () => {
+    const msgs = [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "text", text: "x" }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "r" }] }];
+    const out = withCacheBreakpoint(msgs);
+    expect(out[2].content[0].cache_control).toEqual({ type: "ephemeral" });
+    expect(JSON.stringify(out.slice(0, 2))).not.toMatch(/cache_control/);
+    expect(JSON.stringify(msgs)).not.toMatch(/cache_control/); // the engine's own history is never marked
+    const s = await state();
+    script = [reply(use("l1", "list_tasks", {})), reply(use("l2", "list_orders", {})), reply(use("e", "end_heartbeat", { summary: "ok" }))];
+    await engine.heartbeat(bid, s.agents[0].id, "manual");
+    for (const body of claudeBodies) {
+      const marks = (JSON.stringify(body).match(/cache_control/g) ?? []).length;
+      expect(marks).toBe(2); // system + newest message only, well under the API's limit of 4
+      expect(JSON.stringify(body.messages.at(-1))).toMatch(/cache_control/);
+    }
   });
 });
