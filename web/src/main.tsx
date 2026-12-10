@@ -5,6 +5,7 @@ import "./styles.css";
 import { act, auth, useBiz, useMe } from "./api.ts";
 import { Icon, Loading, Logo, Switch, Toaster, useBusy } from "./ui.tsx";
 import { Login, Signup } from "./pages/Auth.tsx";
+import { Landing } from "./pages/Landing.tsx";
 import { NewBusiness } from "./pages/Onboard.tsx";
 import { Pulse } from "./pages/Pulse.tsx";
 import { Work, TaskPage } from "./pages/Work.tsx";
@@ -72,7 +73,7 @@ function Shell({ children }: { children: (b: any) => ReactNode }) {
 
 function Home() {
   const me = useMe();
-  if (!auth.token) return <Navigate to="/login" replace />;
+  if (!auth.token) return <Landing />;
   if (!me.data) return <Loading />;
   if (!me.data.businesses.length) return <Navigate to="/new" replace />;
   const last = (() => { try { return localStorage.getItem("aries.last"); } catch { return null; } })();

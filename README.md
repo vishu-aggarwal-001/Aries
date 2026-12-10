@@ -26,6 +26,13 @@ The demo simulates a Shopify store, Shippo and email, and scripts the agents, so
 
 For real use: copy `.env.example` to `.env`, fill it in, then `npm start` (or `docker compose up`).
 
+## Deploy
+
+- **Render (one click):** New → Blueprint → pick this repo. `render.yaml` creates the app and Postgres and
+  generates `JWT_SECRET` and `SECRET_KEY`; you fill in `ANTHROPIC_API_KEY`, `PUBLIC_URL` and the Stripe/Shopify keys.
+- **Anywhere with Docker:** `docker compose up` (see `docker-compose.yml`), or build the `Dockerfile`.
+- Signed-out visitors to `/` see the landing page; `/signup` and `/login` are the forms.
+
 ## Tests
 
 ```bash
