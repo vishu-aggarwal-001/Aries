@@ -13,6 +13,10 @@ CREATE TABLE IF NOT EXISTS businesses (
 CREATE TABLE IF NOT EXISTS members (user_id text NOT NULL, business_id text NOT NULL, role text NOT NULL DEFAULT 'owner', PRIMARY KEY (user_id, business_id));
 CREATE TABLE IF NOT EXISTS secrets (business_id text NOT NULL, connection_id text NOT NULL, data text NOT NULL, PRIMARY KEY (business_id, connection_id));
 CREATE TABLE IF NOT EXISTS oauth_states (state text PRIMARY KEY, business_id text NOT NULL, provider text NOT NULL, data text NOT NULL DEFAULT '{}', created_at double precision NOT NULL);
+CREATE TABLE IF NOT EXISTS run_events (id bigserial PRIMARY KEY, business_id text NOT NULL, run_id text NOT NULL, kind text NOT NULL, text text NOT NULL, ts double precision NOT NULL);
+CREATE INDEX IF NOT EXISTS run_events_run ON run_events (run_id, id);
+CREATE INDEX IF NOT EXISTS run_events_biz ON run_events (business_id, id);
+CREATE TABLE IF NOT EXISTS leases (key text PRIMARY KEY, holder text NOT NULL, until double precision NOT NULL);
 `;
 
 export async function openDb(url = process.env.DATABASE_URL): Promise<Db> {
@@ -96,9 +100,59 @@ export class Repo {
   async deleteSecret(bid: string, cid: string) { await this.db.query("DELETE FROM secrets WHERE business_id=$1 AND connection_id=$2", [bid, cid]); }
 }
 
+// ---------- run events ----------
+// A check-in's step-by-step log lives in its own table, appended as it happens, so a running agent never
+// rewrites the whole business document (that was one full rewrite per turn per agent).
+export interface RunEventRow { id: number; run_id: string; kind: string; text: string; ts: number }
+export async function addEvents(db: Db, bid: string, runId: string, evs: { kind: string; text: string; ts: number }[]) {
+  if (!evs.length) return;
+  const params: any[] = []; const rows: string[] = [];
+  evs.forEach((e, i) => { rows.push(`($${i * 5 + 1},$${i * 5 + 2},$${i * 5 + 3},$${i * 5 + 4},$${i * 5 + 5})`); params.push(bid, runId, e.kind, e.text, e.ts); });
+  await db.query(`INSERT INTO run_events (business_id, run_id, kind, text, ts) VALUES ${rows.join(",")}`, params);
+  bus.emit(bid, -1);
+}
+export async function runEvents(db: Db, bid: string, runId: string, limit = 400): Promise<RunEventRow[]> {
+  const r = await db.query<RunEventRow>("SELECT * FROM (SELECT id, run_id, kind, text, ts FROM run_events WHERE business_id=$1 AND run_id=$2 ORDER BY id DESC LIMIT $3) x ORDER BY id", [bid, runId, limit]);
+  return r.rows.map(x => ({ ...x, id: Number(x.id) }));
+}
+/** The newest event of each given run, for "working right now" lists. */
+export async function lastEvents(db: Db, bid: string, runIds: string[]): Promise<Record<string, { kind: string; text: string }>> {
+  if (!runIds.length) return {};
+  const r = await db.query<{ run_id: string; kind: string; text: string }>(
+    "SELECT DISTINCT ON (run_id) run_id, kind, left(text, 300) AS text FROM run_events WHERE business_id=$1 AND run_id = ANY($2) ORDER BY run_id, id DESC", [bid, runIds]);
+  return Object.fromEntries(r.rows.map(x => [x.run_id, { kind: x.kind, text: x.text }]));
+}
+export async function latestEventId(db: Db, bid: string): Promise<number> {
+  const r = await db.query<{ m: string | null }>("SELECT max(id) AS m FROM run_events WHERE business_id=$1", [bid]);
+  return Number(r.rows[0]?.m ?? 0);
+}
+/** Moves step logs still stored inside business documents (from before run_events existed) into the table. */
+export async function migrateRunEvents(repo: Repo) {
+  const r = await repo.db.query<{ id: string }>("SELECT id FROM businesses WHERE jsonb_path_exists(state, '$.runs[*].events[0]')");
+  for (const { id } of r.rows) {
+    const row = await repo.get(id); if (!row) continue;
+    for (const run of row.state.runs) if (run.events?.length) await addEvents(repo.db, id, run.id, run.events);
+    await repo.mutate(id, s => { for (const run of s.runs) delete run.events; });
+  }
+  return r.rows.length;
+}
+
+// ---------- leases: which process is running which agent, so several workers never double-run one ----------
+export async function acquireLease(db: Db, key: string, holder: string, ttlMs: number): Promise<boolean> {
+  const t = Date.now();
+  const r = await db.query("INSERT INTO leases (key, holder, until) VALUES ($1,$2,$3) ON CONFLICT (key) DO UPDATE SET holder=EXCLUDED.holder, until=EXCLUDED.until WHERE leases.until < $4 OR leases.holder = $2 RETURNING key",
+    [key, holder, t + ttlMs, t]);
+  return r.rows.length > 0;
+}
+export async function releaseLease(db: Db, key: string, holder: string) { await db.query("DELETE FROM leases WHERE key=$1 AND holder=$2", [key, holder]); }
+export async function liveLeases(db: Db, prefix: string): Promise<string[]> {
+  const r = await db.query<{ key: string }>("SELECT key FROM leases WHERE key LIKE $1 AND until > $2", [prefix.replace(/[%_\\]/g, "\\$&") + "%", Date.now()]);
+  return r.rows.map(x => x.key.slice(prefix.length));
+}
+
 function trim(s: State) {
   if (s.runs.length > 80) s.runs.splice(0, s.runs.length - 80);
-  for (const r of s.runs) if (r.events.length > 150) r.events.splice(0, r.events.length - 150);
+  for (const r of s.runs) if (r.events && r.events.length > 150) r.events.splice(0, r.events.length - 150);
   if (s.actions.length > 400) s.actions.splice(0, s.actions.length - 400);
   if (s.comments.length > 3000) s.comments.splice(0, s.comments.length - 3000);
 }

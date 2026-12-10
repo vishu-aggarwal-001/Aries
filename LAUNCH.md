@@ -22,7 +22,7 @@ Things only you can do before selling Aries. None of this is legal advice; get a
 - [ ] Deploy with the Dockerfile to Fly.io, Render, Railway or similar, with managed Postgres and daily backups.
 - [ ] Set every variable in `.env.example`. **Never change `SECRET_KEY` after launch**: it decrypts customers' stored credentials.
 - [ ] HTTPS only. Put error monitoring (e.g. Sentry) and uptime checks on `/api/health`.
-- [ ] Before many customers: move agent runs to a separate worker process, and split big businesses' data out of the single JSON document into tables.
+- [ ] Before many customers: run `ARIES_ROLE=web` and `ARIES_ROLE=worker` processes separately (see README → Scaling). Later, split big businesses' tasks and orders out of the single JSON document into tables.
 
 ## 5. Google Play
 - [ ] Pick the final Android application ID (currently `app.aries` in `android/app/build.gradle.kts`). It can never change after the first Play upload.

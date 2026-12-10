@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { createHmac } from "node:crypto";
-import { openDb, Repo, seal, open } from "../src/db.ts";
+import { openDb, Repo, seal, open, migrateRunEvents, runEvents } from "../src/db.ts";
 import { Connections } from "../src/connectors/index.ts";
 import { Engine } from "../src/engine/engine.ts";
 import { buildApp } from "../src/api.ts";
@@ -400,5 +400,61 @@ describe("Aries", () => {
       return requestApproval(d, { type: "action", title: "Buy label", body: "", requestedBy: june.id, actionId: "act2" }).id;
     });
     await expect(req("POST", `/api/b/${bid}/approvals/${other.result}`, { approve: true, edits: { body: "x" } })).rejects.toThrow(/Only customer messages/);
+  });
+
+  it("stores check-in steps in their own table and writes the business document once per check-in", async () => {
+    const s = await state(); const otto = s.agents.find((a: any) => a.name === "Otto");
+    const v0 = (await repo.get(bid))!.version;
+    script = [reply(use("1", "list_orders", {})), reply(use("2", "list_products", {})), reply(use("3", "list_tasks", {})), reply(use("e", "end_heartbeat", { summary: "looked around" }))];
+    const run = (await engine.heartbeat(bid, otto.id, "manual"))!;
+    expect((await repo.get(bid))!.version - v0).toBe(2); // start + finish, not once per turn
+    expect(run.events).toBeUndefined();
+    const { events } = await req("GET", `/api/b/${bid}/runs/${run.id}`);
+    expect(events.map((e: any) => e.kind)).toEqual(["tool", "result", "tool", "result", "tool", "result", "tool", "result"]);
+    expect(run.costUsd).toBeGreaterThan(0);
+  });
+
+  it("two workers never run the same agent at once, and dead check-ins are cleaned up", async () => {
+    await repo.db.query("UPDATE businesses SET usage_usd=0 WHERE id=$1", [bid]);
+    const other = new Engine(repo, conns, { tickMs: 1e9 }); // a second worker sharing the database
+    const s = await state(); const ada = s.agents[0];
+    let release!: () => void; const gate = new Promise<void>(r => { release = r; });
+    let calls = 0;
+    setFakeClaude(async body => { calls++; claudeBodies.push(body); await gate; return reply(use("e", "end_heartbeat", { summary: "one" })); });
+    const first = engine.heartbeat(bid, ada.id, "manual");
+    await new Promise(r => setTimeout(r, 50));
+    expect(await other.heartbeat(bid, ada.id, "manual")).toBeUndefined(); // lease held by the first worker
+    expect(await engine.liveAgents(bid)).toContain(ada.id);
+    release(); await first;
+    expect(calls).toBe(1);
+    expect(await engine.liveAgents(bid)).not.toContain(ada.id);
+    setFakeClaude(body => { claudeBodies.push(body); return script.shift() ?? reply(use("end", "end_heartbeat", { summary: "done" })); });
+    // A check-in left "running" by a crashed process is marked interrupted on the next tick.
+    await repo.mutate(bid, d => { d.running = true; d.runs.push({ id: "ghost", agentId: ada.id, reason: "x", startedAt: Date.now() - 5 * 60_000, endedAt: 0, status: "running", costUsd: 0, inTok: 0, outTok: 0, summary: "" }); });
+    await other.tickBusiness(bid);
+    expect((await state()).runs.find((r: any) => r.id === "ghost").status).toBe("error");
+    await repo.mutate(bid, d => { d.running = false; d.runs.push({ id: "ghost2", agentId: ada.id, reason: "x", startedAt: Date.now() - 5 * 60_000, endedAt: 0, status: "running", costUsd: 0, inTok: 0, outTok: 0, summary: "" }); });
+    await other.reapAll(); // even with the crew off duty
+    expect((await state()).runs.find((r: any) => r.id === "ghost2").status).toBe("error");
+    await repo.mutate(bid, d => { d.running = false; });
+  });
+
+  it("moves step logs out of old business documents", async () => {
+    await repo.mutate(bid, d => { d.runs.push({ id: "old1", agentId: d.agents[0].id, reason: "x", startedAt: 1, endedAt: 2, status: "ok", costUsd: 0, inTok: 0, outTok: 0, summary: "", events: [{ kind: "think", text: "legacy step", ts: 1 }] }); });
+    expect(await migrateRunEvents(repo)).toBeGreaterThanOrEqual(1);
+    expect((await state()).runs.find((r: any) => r.id === "old1").events).toBeUndefined();
+    expect((await runEvents(repo.db, bid, "old1"))[0].text).toBe("legacy step");
+    expect(await migrateRunEvents(repo)).toBe(0);
+  });
+
+  it("in a split deployment, Run now asks the workers instead of running in the web process", async () => {
+    const web = buildApp({ repo, conns, engine, publicUrl: "https://app.test", inlineRuns: false });
+    const s = await state(); const max = s.agents.find((a: any) => a.name === "Max");
+    const r = await web.request(`/api/b/${bid}/agents/${max.id}/run`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    expect(r.status).toBe(200);
+    const a = (await state()).agents.find((x: any) => x.id === max.id);
+    expect(a.wake).toBe(true); expect(a.wakeReason).toMatch(/check in now/);
+    const h = await (await app.request("/api/health")).json();
+    expect(h).toMatchObject({ ok: true, db: "ok" });
   });
 });

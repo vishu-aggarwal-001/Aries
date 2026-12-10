@@ -39,7 +39,9 @@ export interface Routine { id: string; title: string; description: string; assig
 export interface RunEvent { kind: string; text: string; ts: number }
 export interface Run {
   id: string; agentId: string; reason: string; startedAt: number; endedAt: number; status: "running" | "ok" | "error";
-  costUsd: number; inTok: number; outTok: number; summary: string; events: RunEvent[];
+  costUsd: number; inTok: number; outTok: number; summary: string;
+  /** Only in documents from before step logs moved to the run_events table; migrated at startup. */
+  events?: RunEvent[];
 }
 export interface Activity { id: string; actor: string; text: string; taskId?: string | null; ts: number }
 

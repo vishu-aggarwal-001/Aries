@@ -36,7 +36,7 @@ export function boundTools(s: State): BoundTool[] {
 
 export const describeConnections = (s: State) =>
   s.connections.length
-    ? s.connections.map(c => `- ${c.label} (${defOf(c.type)?.label ?? c.type}) — ${c.status}${c.error ? `: ${c.error}` : ""}; tools prefixed ${slugOf(s, c)}__`).join("\n")
+    ? s.connections.map(c => `- ${named(c.label, defOf(c.type)?.label ?? c.type)} — ${c.status}${c.error ? `: ${c.error}` : ""}; tools prefixed ${slugOf(s, c)}__`).join("\n")
     : "(nothing connected yet)";
 
 export class Connections {
@@ -63,7 +63,7 @@ export class Connections {
     await this.repo.setSecret(bid, conn.id, secrets);
     await this.repo.mutate(bid, s => {
       s.connections.push(conn); log(s, BOARD, `connected ${conn.label}`);
-      for (const a of s.agents.filter(a => !a.reportsTo)) wake(s, a.id, `${conn.label} (${def.label}) was just connected. Its tools are now available to the team.`);
+      for (const a of s.agents.filter(a => !a.reportsTo)) wake(s, a.id, `${named(conn.label, def.label)} was just connected. Its tools are now available to the team.`);
     });
     if (def.sync) await this.sync(bid, conn.id).catch(() => {});
     return conn;
@@ -227,3 +227,6 @@ function sameInput(a: any, b: any): boolean {
   const norm = (v: any): any => Array.isArray(v) ? v.map(norm) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map(k => [k, norm(v[k])])) : typeof v === "string" ? v.trim() : v;
   return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
 }
+
+/** "Bookings (MCP server)", but just "Email (Resend)" when the label already is the app's name. */
+const named = (label: string, app: string) => (label === app ? label : `${label} (${app})`);

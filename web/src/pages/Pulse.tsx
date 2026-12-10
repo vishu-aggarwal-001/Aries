@@ -15,7 +15,7 @@ export function Pulse({ b }: { b: any }) {
   const toShip = s.orders.filter((o: any) => o.stage === "to_ship").length;
   const pending = s.approvals.filter((a: any) => a.status === "pending");
   const low = s.products.filter((p: any) => p.inventory != null && p.inventory <= s.settings.lowStock).length;
-  const liveRuns = s.runs.filter((r: any) => r.status === "running");
+  const liveRuns: any[] = b.liveRuns ?? [];
   const ceo = s.agents.find((a: any) => !a.reportsTo);
   const brief = [...s.docs].reverse().find((d: any) => d.key === "daily-brief");
   const broken = s.connections.filter((c: any) => c.status === "error");
@@ -75,7 +75,7 @@ export function Pulse({ b }: { b: any }) {
       {liveRuns.length > 0 && <>
         <Section title="Working right now" />
         <div className="stack">{liveRuns.map((r: any) => {
-          const last = r.events[r.events.length - 1];
+          const last = r.last;
           return (
             <Link key={r.id} to={`/b/${bid}/run/${r.id}`} className="card click row" style={{ color: "inherit" }}>
               <Avatar a={agentOf(s, r.agentId)} size={32} live />

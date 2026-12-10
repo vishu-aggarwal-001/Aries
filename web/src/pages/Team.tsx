@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { act, ago, agentOf, modelLabel, money, nameOf, OPEN, useCatalog } from "../api.ts";
-import { Avatar, Empty, Field, Markdown, Meter, Modal, Pill, Section, useBusy } from "../ui.tsx";
+import { act, ago, agentOf, modelLabel, money, nameOf, OPEN, useCatalog, req } from "../api.ts";
+import { Avatar, Empty, Field, Markdown, Meter, Modal, Pill, Section, useBusy, Loading } from "../ui.tsx";
 import { NewTask, TaskCard } from "./Work.tsx";
 
 export function Team({ b }: { b: any }) {
@@ -126,7 +126,15 @@ export function RunRow({ s, r, bid, showAgent }: any) {
 export function RunPage({ b }: { b: any }) {
   const { rid } = useParams(); const s = b.state; const r = s.runs.find((x: any) => x.id === rid);
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (r?.status === "running") end.current?.scrollIntoView({ behavior: "smooth" }); }, [r?.events.length]);
+  // Steps live server-side in their own table; refetch whenever the live business snapshot changes.
+  const [events, setEvents] = useState<any[] | null>(null);
+  const live = b.liveRuns?.find((x: any) => x.id === rid)?.last?.text;
+  useEffect(() => {
+    let gone = false;
+    req("GET", `/api/b/${b.id}/runs/${rid}`).then(d => { if (!gone) setEvents(d.events); }).catch(() => { if (!gone) setEvents([]); });
+    return () => { gone = true; };
+  }, [b.id, rid, r?.status, r?.endedAt, live]);
+  useEffect(() => { if (r?.status === "running") end.current?.scrollIntoView({ behavior: "smooth" }); }, [events?.length]);
   if (!r) return <Empty>Check-in not found.</Empty>;
   const icon: any = { think: ["●", "var(--text)"], tool: ["▸", "var(--gold)"], result: ["↳", "var(--faint)"], search: ["⌕", "var(--ice)"], error: ["!", "var(--red)"] };
   return (
@@ -136,7 +144,8 @@ export function RunPage({ b }: { b: any }) {
       <div className="row small"><Pill color={r.status === "ok" ? "var(--green)" : r.status === "error" ? "var(--red)" : "var(--molten)"}>{r.status}</Pill><span className="muted">{money(r.costUsd)} · {Math.round(r.inTok / 1000)}k in / {Math.round(r.outTok / 1000)}k out · {ago(r.startedAt)}</span></div>
       <Section title="Why they woke up" /><div className="card small" style={{ whiteSpace: "pre-wrap" }}>{r.reason}</div>
       <Section title="What they did" />
-      <div className="stack">{r.events.map((e: any, i: number) => (
+      {events === null && <Loading />}
+      <div className="stack">{(events ?? []).map((e: any, i: number) => (
         <div key={i} className="row" style={{ alignItems: "flex-start" }}>
           <span aria-hidden style={{ width: 20, flex: "none", textAlign: "center", fontWeight: 800, color: (icon[e.kind] ?? ["", ""])[1], fontSize: e.kind === "think" ? 9 : 15, lineHeight: "22px" }}>{(icon[e.kind] ?? ["•"])[0]}</span>
           {e.kind === "think" ? <div className="grow"><Markdown text={e.text} /></div>

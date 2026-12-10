@@ -52,6 +52,21 @@ cd server && npm test     # end-to-end: accounts, tenancy, roles, Shopify sync, 
 - **Billing**: plans in `server/src/plans.ts` (price and monthly AI allowance), Stripe Checkout + webhook,
   per-business usage metering with a hard stop.
 
+## Scaling
+
+One process (`ARIES_ROLE=all`) is fine to start. With more customers, run two kinds of process against the same Postgres:
+
+- `ARIES_ROLE=web`: the API and web app. Stateless; add more behind a load balancer as traffic grows.
+- `ARIES_ROLE=worker`: runs the agents. Add more as the crews grow. A lease in Postgres makes sure no two
+  workers run the same agent at once, and check-ins left behind by a crashed worker are marked interrupted.
+
+Check-in step logs live in their own `run_events` table (kept 30 days), so a running agent appends rows instead
+of rewriting the business document every turn. Deploys send SIGTERM; running check-ins get `SHUTDOWN_GRACE_MS`
+to finish. `/api/health` checks the database too, so point uptime monitors and load balancers at it.
+
+Still to do at much larger scale: move tasks, comments and orders out of the per-business JSON document into
+their own tables, and switch live updates from polling to Postgres `LISTEN/NOTIFY` when using split processes.
+
 ## Android
 
 ```bash
