@@ -457,4 +457,20 @@ describe("Aries", () => {
     const h = await (await app.request("/api/health")).json();
     expect(h).toMatchObject({ ok: true, db: "ok" });
   });
+
+  it("stops a check-in when the owner pauses the agent mid-way", async () => {
+    const s = await state(); const max = s.agents.find((a: any) => a.name === "Max");
+    let turn = 0;
+    setFakeClaude(async body => {
+      claudeBodies.push(body);
+      if (++turn === 1) await repo.mutate(bid, d => { d.agents.find(a => a.id === max.id)!.paused = true; });
+      return reply(use("t" + turn, "list_tasks", {}));
+    });
+    const run = (await engine.heartbeat(bid, max.id, "manual"))!;
+    expect(turn).toBe(1);
+    const { events } = await req("GET", `/api/b/${bid}/runs/${run.id}`);
+    expect(events.at(-1).text).toMatch(/Stopped by the owner/);
+    await repo.mutate(bid, d => { d.agents.find(a => a.id === max.id)!.paused = false; });
+    setFakeClaude(body => { claudeBodies.push(body); return script.shift() ?? reply(use("end", "end_heartbeat", { summary: "done" })); });
+  });
 });

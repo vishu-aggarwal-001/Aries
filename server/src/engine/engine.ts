@@ -12,7 +12,7 @@ import { PERIOD_MS, billingInfo } from "../plans.ts";
 export interface EngineOpts { tickMs?: number; maxConcurrent?: number; perBusiness?: number; maxTurns?: number; syncEveryMs?: number; webSearch?: boolean }
 
 const PROCESS_ID = `${hostname()}:${process.pid}`;
-const LEASE_MS = 10 * 60_000;
+const LEASE_MS = 20 * 60_000; // longer than any single turn (a 4-minute model call plus several tool calls); renewed every turn
 
 export class Engine {
   /** Identifies this engine in leases: unique per process and per instance. */
@@ -189,7 +189,10 @@ export class Engine {
         await flushEvents();
         await acquireLease(this.repo.db, lease, this.holder, LEASE_MS); // renew
         if (summary) break;
-        if (me.spentUsd + spent >= me.budgetUsd) { ev("error", "Budget reached; stopping."); break; }
+        // A read (not a write): stop if the owner fired, paused or cut the budget of this agent mid-check-in.
+        const live = (await this.repo.get(bid))?.state.agents.find(x => x.id === agentId);
+        if (!live || live.paused) { ev("error", "Stopped by the owner."); break; }
+        if (live.spentUsd + spent >= live.budgetUsd) { ev("error", "Budget reached; stopping."); break; }
         if (!results.length) break;
         if (turn === this.o.maxTurns - 1) results.push({ type: "text", text: "Turn limit almost reached: save progress and call end_heartbeat now." });
         messages.push({ role: "user", content: results });
